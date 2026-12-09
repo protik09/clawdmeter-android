@@ -106,17 +106,31 @@ def find_claude():
     return shutil.which("claude", path=os.pathsep.join([os.environ.get("PATH", "")] + [str(p) for p in extra]))
 
 
-def renew_token():
-    """Claude Code owns refresh; any CLI call that needs the token renews it."""
+RENEW_RETRY = 6 * 3600  # a renewal that left the token unchanged: don't run claude again for that token this long
+_renew_failed = {}  # access token -> time.monotonic() of the renewal that didn't change it
+
+
+def renew_token(old):
+    """Claude Code owns refresh; any CLI call that needs the token renews it. True if the token changed."""
+    if time.monotonic() - _renew_failed.get(old, -1e9) < RENEW_RETRY:
+        return False  # signed out: rerunning claude every poll only flashes windows and earns 429s
     claude = find_claude()
     if not claude:
-        return log("token expired and the claude CLI wasn't found to renew it")
+        log("token expired and the claude CLI wasn't found to renew it")
+        return False
     log("token expired or refused; running `claude -p /usage` to renew it")
+    # pythonw has no console, so Windows would give claude.exe its own (flashing) window
+    kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
     try:
         subprocess.run([claude, "-p", "/usage", "--output-format", "json"], check=False, cwd=HOME, capture_output=True,
-                       timeout=120, stdin=subprocess.DEVNULL, env={**os.environ, "CLAWDBRIDGE_NOHOOK": "1"})
+                       timeout=120, stdin=subprocess.DEVNULL, env={**os.environ, "CLAWDBRIDGE_NOHOOK": "1"}, **kw)
     except (OSError, subprocess.SubprocessError) as e:
         log("renew failed:", e)
+    if read_token()[0] != old:
+        return True
+    _renew_failed[old] = time.monotonic()
+    log(f"the token didn't change: sign in again (run `claude`, then /login); next try in {RENEW_RETRY // 3600} h")
+    return False
 
 
 def http_usage(token):
@@ -132,14 +146,14 @@ def fetch_usage():
     import urllib.error
     token, exp = read_token()
     if exp and exp / 1000 <= time.time() + 60:
-        renew_token()
+        if not renew_token(token):
+            raise RuntimeError("Claude Code is signed out; run `claude`, then /login")
         token, _ = read_token()
     try:
         return http_usage(token)
     except urllib.error.HTTPError as e:
-        if e.code != 401:
+        if e.code != 401 or not renew_token(token):
             raise
-    renew_token()
     return http_usage(read_token()[0])
 
 
