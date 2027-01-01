@@ -23,7 +23,9 @@ Activity and alerts: files the `hook` command writes in the state dir (upstream'
 Optional: bleak (Bluetooth), zeroconf (auto-discovery). Without them, those links are off.
 """
 
+import functools
 import json
+import operator
 import os
 import re
 import shutil
@@ -117,6 +119,7 @@ def keychain_secret():
                 "-s",
                 svc,
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=15,
@@ -1031,7 +1034,7 @@ def set_cron(line):
     """Put `@reboot <line>` in this user's crontab, or with None take it out. True if that worked."""
     if not shutil.which("crontab"):
         return False
-    r = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    r = subprocess.run(["crontab", "-l"], check=False, capture_output=True, text=True)
     if r.returncode and not re.search(
         r"no f?crontab|no such file", r.stderr, re.IGNORECASE
     ):
@@ -1044,6 +1047,7 @@ def set_cron(line):
         new == old
         or subprocess.run(
             ["crontab", "-"],
+            check=False,
             input="\n".join(new) + "\n",
             text=True,
             capture_output=True,
@@ -1071,7 +1075,9 @@ def autostart_linux(on, cmd):
     sysd = (
         shutil.which("systemctl")
         and subprocess.run(
-            ["systemctl", "--user", "show-environment"], capture_output=True
+            ["systemctl", "--user", "show-environment"],
+            check=False,
+            capture_output=True,
         ).returncode
         == 0
     )
@@ -1111,7 +1117,9 @@ WantedBy=default.target
         return how
     if sysd:
         subprocess.run(
-            ["systemctl", "--user", "disable", "--now", unit.name], capture_output=True
+            ["systemctl", "--user", "disable", "--now", unit.name],
+            check=False,
+            capture_output=True,
         )
         unit.unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
@@ -1152,7 +1160,9 @@ def autostart_mac(on, cmd):
 
     plist = HOME / "Library/LaunchAgents/com.clawdmeter.bridge.plist"
     dom = f"gui/{os.getuid()}"
-    subprocess.run(["launchctl", "bootout", dom, str(plist)], capture_output=True)
+    subprocess.run(
+        ["launchctl", "bootout", dom, str(plist)], check=False, capture_output=True
+    )
     if not on:
         plist.unlink(missing_ok=True)
         return
@@ -1456,7 +1466,11 @@ def selftest():
         )  # idempotent, and not rewritten (read-only files filled in)
         assert s.stat().st_ino == ino
         h = json.loads(s.read_text())["hooks"]
-        cmds = [x["command"] for g in sum(h.values(), []) for x in g["hooks"]]
+        cmds = [
+            x["command"]
+            for g in functools.reduce(operator.iadd, h.values(), [])
+            for x in g["hooks"]
+        ]
         assert cmds.count("prettier --write") == 2 and not any(
             "clawdmeter" in c for c in cmds
         ), cmds
