@@ -35,16 +35,16 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Self-update from GitHub Releases: checks at launch and once a day, and installs a newer release's APK over this
- * app. Since Android 12 an app may update itself without a prompt when the user has let it install apps
- * ("Install unknown apps") and the new APK is signed with the same key, which is why release CI signs every
- * release with one permanent key.
+ * Self-update from GitHub Releases: checks at launch and once a day. The page shows a newer release's notes and asks;
+ * only the user's yes to that version installs its APK over this app. Since Android 12 an app may update itself
+ * without a second prompt from Android when the user has let it install apps ("Install unknown apps") and the new APK
+ * is signed with the same key, which is why release CI signs every release with one permanent key.
  * Installing closes the app. Android reopens it when it's the Home app (kiosk mode); otherwise UpdateReceiver tries,
  * and leaves a notification to tap.
  */
 final class Updater {
     static final String PREFS = "updates", CHANNEL = "updates";
-    static final int NOTE_ID = 1, REQ_NOTIF = 2;
+    static final int NOTE_ID = 1, REQ_NOTIF = 2, MAX_NOTES = 8000;
     static final long HOUR = 3600_000L, DAY = 24 * HOUR, LAUNCH_GAP = 10 * 60_000L;
     static final Pattern SEMVER = Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)");
     static volatile Updater live; // the running activity's updater, for UpdateReceiver
@@ -55,11 +55,12 @@ final class Updater {
     final ExecutorService io = Executors.newSingleThreadExecutor();
     final boolean dev = !SEMVER.matcher(BuildConfig.VERSION_NAME).find(); // a local build: no updates
     // Written on the UI thread; volatile because the page reads them from WebView's bridge thread (info()).
-    volatile String status = "idle", latest, error; // idle | checking | available | downloading | installing | confirm
+    volatile String status = "idle", latest, notes = "", error; // idle | checking | available | downloading | installing | confirm
     volatile int pct;
     String url, digest;
     long size;
-    boolean launched, wantInstall, closed;
+    boolean launched, closed;
+    boolean wantInstall; // the user said yes to installing `latest`
 
     Updater(MainActivity a) {
         this.a = a;
@@ -93,6 +94,7 @@ final class Updater {
         }
     };
 
+    /** Check by itself. Installing always takes the user's yes. */
     boolean auto() { return prefs.getBoolean("auto", true); }
 
     boolean canInstall() { return a.getPackageManager().canRequestPackageInstalls(); }
@@ -112,14 +114,16 @@ final class Updater {
         if (on && !dev) check(); else push();
     }
 
-    /** "Update" in the menu: install now, retrying a version that failed before. */
-    void installNow() {
-        if (latest == null) return;
+    /** "Update" under the release notes of version v: a yes to that version only, not to one found since. */
+    void installNow(String v) {
+        if (latest == null || !latest.equals(v)) return;
         wantInstall = true;
         error = null;
-        prefs.edit().remove("failed").remove("failedWhy").apply();
         if (canInstall()) install(); else allow();
     }
+
+    /** "Not now": also takes back a yes that was still waiting for the install permission. */
+    void decline() { wantInstall = false; }
 
     /**
      * "Switch to release" in a dev build's menu: install the latest published release over this build. Dev builds
@@ -130,7 +134,6 @@ final class Updater {
         if (!dev || busy()) return;
         wantInstall = true;
         latest = null;
-        prefs.edit().remove("failed").remove("failedWhy").apply();
         check();
     }
 
@@ -151,16 +154,16 @@ final class Updater {
         if (canInstall()) push(); else allow();
     }
 
-    /** Back from the system settings: if that granted the install permission, go on with a waiting update. */
+    /** Back from the system settings: if that granted the install permission, go on with the update the user chose. */
     void onResume() {
         if (closed || (dev && !wantInstall)) return;
-        if (status.equals("available") && canInstall() && (wantInstall || (auto() && error == null))) install();
+        if (status.equals("available") && canInstall() && wantInstall) install();
         else push();
     }
 
     // ---- checking ---------------------------------------------------------------------------
 
-    /** Ask GitHub for the latest release (drafts and pre-releases excluded); install it when newer and wanted. */
+    /** Ask GitHub for the latest release (drafts and pre-releases excluded); the page asks about a newer one. */
     void check() {
         if ((dev && !wantInstall) || busy()) return; // a dev build checks only for switchToRelease()
         status = "checking";
@@ -188,8 +191,10 @@ final class Updater {
                     break;
                 }
                 String v = tag.replaceFirst("^v", ""), u = apk, s = sha;
+                String body = r.isNull("body") ? "" : r.optString("body");
+                String txt = body.length() > MAX_NOTES ? body.substring(0, MAX_NOTES) + "\u2026" : body;
                 long n = sz;
-                h.post(() -> found(v, code, u, n, s));
+                h.post(() -> found(v, code, u, n, s, txt));
             } catch (IOException | JSONException | RuntimeException e) {
                 h.post(() -> {
                     status = latest != null ? "available" : "idle";
@@ -200,7 +205,7 @@ final class Updater {
         });
     }
 
-    void found(String v, int code, String apk, long sz, String sha) {
+    void found(String v, int code, String apk, long sz, String sha, String txt) {
         if (closed) return;
         prefs.edit().putLong("checkedAt", System.currentTimeMillis()).apply();
         if (code <= BuildConfig.VERSION_CODE || apk == null) {
@@ -209,24 +214,21 @@ final class Updater {
             push();
             return;
         }
+        if (!dev && !v.equals(latest)) wantInstall = false; // a yes was for the version whose notes were shown
         latest = v;
+        notes = txt;
         url = apk;
         size = sz;
         digest = sha;
         status = "available";
-        // A version that failed to install isn't retried by itself (that would download it again every day).
-        if (v.equals(prefs.getString("failed", null))) {
-            error = prefs.getString("failedWhy", null);
-            push();
-        } else if (auto() || wantInstall) install();
-        else push();
+        if (wantInstall) install(); else push();
     }
 
     // ---- installing -------------------------------------------------------------------------
 
     void install() {
         if (latest == null || busy() || closed) return;
-        if (!canInstall()) { // the menu asks for the permission; a switch from a dev build asks right away
+        if (!canInstall()) { // installNow() asks for the permission; a switch from a dev build asks right away
             status = "available";
             push();
             if (dev) allow();
@@ -279,7 +281,7 @@ final class Updater {
                 }
             } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
                 if (id != -1) try { pi.abandonSession(id); } catch (RuntimeException ignored) { }
-                if (!closed) h.post(() -> failed(v, "Download failed (" + e.getMessage() + ")"));
+                if (!closed) h.post(() -> failed("Download failed (" + e.getMessage() + ")"));
             }
         });
     }
@@ -294,15 +296,15 @@ final class Updater {
         if (closed || latest == null) return;
         if (st == PackageInstaller.STATUS_SUCCESS) return;
         if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) { status = "confirm"; push(); return; } // Android's dialog is up
-        failed(latest, st == PackageInstaller.STATUS_FAILURE_ABORTED ? "Install cancelled"
+        failed(st == PackageInstaller.STATUS_FAILURE_ABORTED ? "Install cancelled"
                 // the usual reason: this copy and the release are signed with different keys
                 : st == PackageInstaller.STATUS_FAILURE_CONFLICT ? latest + " can't replace this copy (different signing key): uninstall this app, then install it from the Releases page"
                 : st == PackageInstaller.STATUS_FAILURE_STORAGE ? "Install failed: not enough storage"
                 : "Install failed" + (msg == null ? "" : " (" + msg + ")"));
     }
 
-    void failed(String v, String why) {
-        prefs.edit().putString("failed", v).putString("failedWhy", why).remove("installing").apply();
+    void failed(String why) {
+        prefs.edit().remove("installing").apply();
         wantInstall = false;
         status = "available";
         error = why;
@@ -317,6 +319,7 @@ final class Updater {
             o.put("version", BuildConfig.VERSION_NAME).put("dev", dev).put("auto", auto())
                     .put("canInstall", canInstall()).put("askNotif", askNotif()).put("status", status).put("pct", pct)
                     .put("latest", latest == null ? JSONObject.NULL : latest)
+                    .put("notes", notes)
                     .put("error", error == null ? JSONObject.NULL : error)
                     .put("checkedAt", prefs.getLong("checkedAt", 0));
         } catch (JSONException ignored) { }

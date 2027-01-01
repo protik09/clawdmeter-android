@@ -16,15 +16,17 @@ Download the latest files from the [Releases page](https://github.com/protik09/c
 
 ### Updates
 
-The app updates itself: it checks the Releases page when it starts and once a day, and installs a new version
-without asking.
+The app checks the Releases page when it starts and once a day. When there's a new version it shows the release
+notes and asks; nothing is installed until you tap *Update*, every time.
 
-- **First time:** ☰ → *Let Clawdmeter install its updates*. Android asks whether Clawdmeter may show
-  notifications, then opens its *Install unknown apps* switch for Clawdmeter. Until that switch is on, a dot on ☰
-  says an update is waiting.
+- **Not now:** it doesn't ask about that version again, but a dot on ☰ says it's waiting, and ☰ → *Update* opens the
+  question. Unanswered, the question goes away after 5 minutes and comes back with the next check.
+- **First time:** after you tap *Update*, Android asks whether Clawdmeter may show notifications, then opens its
+  *Install unknown apps* switch for Clawdmeter. Turn it on and go back; the update continues.
 - **Installing closes the app for a moment.** As the Home app ([kiosk mode](#running-it-unattended)) Android
   reopens it. Otherwise Android usually doesn't let it reopen itself: tap the *Clawdmeter updated* notification.
-- ☰ shows the version and the last check, and has *Check* (or *Update*) and an *Update automatically* switch.
+- ☰ shows the version and the last check, and has *Check* (or *Update*) and a
+  *Check for updates automatically* switch.
 - **Coming from 0.4.0 or older:** uninstall the app once, then install the new APK. Each of those versions was
   signed with a throwaway key, and Android only replaces an app with one signed by the same key. This resets the
   app's settings.
@@ -90,7 +92,7 @@ python3 bridge/build_installers.py               # dist/: the three installers +
 Signing: release CI signs every APK with one permanent key, from the repo secrets `CLAWDMETER_KEYSTORE_B64`
 (a base64 PKCS12 file, alias `clawdmeter`) and `CLAWDMETER_KEYSTORE_PASSWORD`.
 
-Local builds are version `dev`, which never self-updates automatically; its menu has a **Switch to release** button
+Local builds are version `dev`, which never checks for updates; its menu has a **Switch to release** button
 that installs the latest published release. If `~/.clawdmeter-signing/clawdmeter.p12` and `password.txt` exist, local
 builds are signed with the release key (so they install over a release, and the button works); otherwise with your
 own debug key. `CLAWDMETER_KEYSTORE` and `CLAWDMETER_KEYSTORE_PASSWORD` override those paths. To try an update

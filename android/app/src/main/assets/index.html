@@ -88,6 +88,14 @@ footer{font-family:Mono,monospace;color:var(--accent);font-size:calc(6.6*var(--u
 .sheet .switch input:checked{background:var(--accent);border-color:var(--accent)}
 .sheet .switch input:checked::after{transform:translateX(18px);background:#000}
 #about p{line-height:1.45}
+#update{z-index:12} /* over any other sheet */
+#update .box{overflow:hidden} /* the notes scroll; the buttons stay in view */
+#upnotes{flex:0 1 auto;min-height:3em;overflow-y:auto;padding:12px;border-radius:10px;background:var(--bg);font-size:14px;line-height:1.45;overflow-wrap:anywhere}
+#upnotes .h{font-weight:600}
+#upnotes .li{padding-left:1em;text-indent:-1em}
+#upnotes div+div{margin-top:6px}
+#update .btns button:disabled{opacity:.4}
+#update #upgo{background:var(--accent);border-color:var(--accent);color:#000}
 </style>
 </head>
 <body>
@@ -122,8 +130,8 @@ footer{font-family:Mono,monospace;color:var(--accent);font-size:calc(6.6*var(--u
   <div><label>App version</label>
     <div class="item"><span class="nm" id="uver"></span><span class="ad" id="ustat"></span><button class="x" id="ucheck">Check</button></div>
   </div>
-  <label class="switch" id="uautorow">Update automatically<input type="checkbox" id="uauto"></label>
-  <button id="uallow" class="linkbtn"></button>
+  <label class="switch" id="uautorow">Check for updates automatically<input type="checkbox" id="uauto"></label>
+  <button id="uallow" class="linkbtn">Let Clawdmeter notify you after an update &rsaquo;</button>
   <button id="openabout" class="linkbtn">About Clawdmeter &rsaquo;</button>
   <div class="btns"><button id="test">Test alert</button><button id="close">Done</button></div>
   <div id="hint">Tap the clock to change brightness.</div>
@@ -144,6 +152,14 @@ footer{font-family:Mono,monospace;color:var(--accent);font-size:calc(6.6*var(--u
   <button class="linkbtn" data-url="https://github.com/HermannBjorgvin/Clawdmeter">The original Clawdmeter, by HermannBjorgvin &rsaquo;</button>
   <div class="note">The code is under the Apache-2.0 license. Clawd, in the sprites and the app icon, is Anthropic's character; the sprites come from the original Clawdmeter. DejaVu Sans Mono is under the Bitstream Vera license.</div>
   <div class="btns"><button id="aclose">Done</button></div>
+</div></div>
+<div id="update" class="sheet"><div class="box">
+  <h2 id="uptitle"></h2>
+  <div class="note" id="upfrom"></div>
+  <div id="upnotes"></div>
+  <button id="upmore" class="linkbtn">See this release on GitHub &rsaquo;</button>
+  <div class="note" id="upstat"></div>
+  <div class="btns"><button id="upno"></button><button id="upgo"></button></div>
 </div></div>
 <script src="clawd/manifest.js"></script>
 <script>
@@ -787,10 +803,15 @@ $('#install').addEventListener('click', e => { if (e.target === e.currentTarget)
 function openLink(u) { if (AND) AND.openUrl(u); else window.open(u, '_blank', 'noopener'); }
 $('#iopen').addEventListener('click', () => openLink(RELEASES));
 
-// ---- app version and updates: Updater.java checks GitHub Releases daily and installs new versions itself ----
+// ---- app version and updates: Updater.java checks GitHub Releases daily; the user says yes to each install ----
 let upd = null, notice = null; // upd: Updater's state; notice: a line the status bar shows for a while
 try { upd = AND && AND.updateInfo ? JSON.parse(AND.updateInfo()) : null; } catch {}
-window.onUpdate = u => { upd = u; renderUpdate(); };
+window.onUpdate = u => {
+  const checked = upd && upd.status === 'checking';
+  upd = u; renderUpdate();
+  // a check just found a version the user hasn't answered about yet
+  if (checked && !u.dev && u.status === 'available' && !u.error && LS.get('updAsked', '') !== u.latest) openUpdate();
+};
 if (upd && !upd.dev) { // just updated: say so
   const was = LS.get('ver', null);
   if (was && was !== upd.version) notice = { m: 'Updated to ' + upd.version, until: now() + 20000 };
@@ -812,8 +833,8 @@ function updText(u) {
 }
 function renderUpdate() {
   const u = upd, on = !!u && !u.dev;
-  // dot on the menu: an update is waiting for you, or automatic updates can't install anything yet
-  $('#menu').classList.toggle('badge', on && (u.status === 'available' || (u.auto && !u.canInstall)));
+  // dot on the menu: an update is waiting for you
+  $('#menu').classList.toggle('badge', on && u.status === 'available');
   setText($('#uver'), u ? u.version : 'web');
   setText($('#ustat'), u ? updText(u) : 'Updates need the Android app');
   const b = $('#ucheck');
@@ -823,13 +844,61 @@ function renderUpdate() {
   setText(b, u && u.dev ? 'Switch to release' : u && u.status === 'available' ? 'Update' : 'Check');
   setStyle($('#uautorow'), 'display', on ? '' : 'none');
   $('#uauto').checked = on && u.auto;
-  // Silent installs need "Install unknown apps" for this app; the notification permission is asked for with it.
-  const allow = $('#uallow'), needInstall = on && !u.canInstall && (u.auto || u.status === 'available');
-  setText(allow, needInstall ? 'Let Clawdmeter install its updates ›'
-    : on && u.auto && u.askNotif ? 'Let Clawdmeter notify you after an update ›' : '');
-  setStyle(allow, 'display', allow.textContent ? '' : 'none');
+  // Without the install permission, the first Update asks for both (Updater.allow).
+  setStyle($('#uallow'), 'display', on && u.canInstall && u.askNotif ? '' : 'none');
+  renderPrompt();
 }
-$('#ucheck').addEventListener('click', () => { if (upd && upd.dev) AND.switchToRelease(); else if (upd) upd.status === 'available' ? AND.installUpdate() : AND.checkUpdate(); });
+
+// The question: what's new in this version, and whether to install it. Stays open to show progress and errors.
+const PROMPT_MS = 5 * 60000; // nobody there: give the display back to the meters; the next check asks again
+let promptT = 0;
+function updateOpen() { return $('#update').classList.contains('open'); }
+function openUpdate() {
+  $('#update').classList.add('open');
+  renderPrompt();
+  $('#upnotes').scrollTop = 0;
+  armPrompt();
+}
+function armPrompt() { clearTimeout(promptT); promptT = setTimeout(() => closeUpdate(false), PROMPT_MS); }
+function closeUpdate(answered) {
+  clearTimeout(promptT);
+  $('#update').classList.remove('open');
+  if (answered && upd && upd.latest) LS.set('updAsked', upd.latest); // don't ask about this version again; the menu still offers it
+  if (AND) AND.declineUpdate();
+}
+function renderPrompt() {
+  if (!updateOpen()) return;
+  const u = upd;
+  if (!u || !u.latest) return closeUpdate(false); // that release is gone
+  const ready = u.status === 'available';
+  setText($('#uptitle'), `Update to ${u.latest}?`);
+  setText($('#upfrom'), `You have ${u.version}. What's new in ${u.latest}:`);
+  const box = $('#upnotes');
+  if (box.dataset.src !== u.latest + u.notes) { box.dataset.src = u.latest + u.notes; box.replaceChildren(...notesEls(u.notes)); }
+  setText($('#upstat'), !ready || u.error ? updText(u)
+    : u.canInstall ? 'Installing closes the app for a moment.'
+    : 'Android will first ask you to let Clawdmeter install apps. Installing closes the app for a moment.');
+  setText($('#upno'), ready ? 'Not now' : 'Hide');
+  setText($('#upgo'), ready && u.error ? 'Try again' : 'Update');
+  $('#upgo').disabled = !ready;
+}
+// The notes are Markdown from the network: show them as plain text (never innerHTML), with headings and bullets.
+function notesEls(md) {
+  const out = [];
+  for (const raw of (md || '').replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/)) {
+    const s = raw.trim();
+    if (!s || /^\**Full Changelog/i.test(s)) continue;
+    const h = /^#{1,6}\s+/.test(s), li = /^[-*+]\s+/.test(s);
+    const t = s.replace(/^(#{1,6}|[-*+])\s+/, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/\*\*|`/g, '');
+    out.push(el('div', h ? 'h' : li ? 'li' : '', (li ? '• ' : '') + t));
+  }
+  return out.length ? out : [el('div', '', 'This release has no notes.')];
+}
+$('#update').addEventListener('pointerdown', armPrompt); // someone is reading
+$('#upno').addEventListener('click', () => closeUpdate(true));
+$('#upgo').addEventListener('click', () => { LS.set('updAsked', upd.latest); AND.installUpdate(upd.latest); });
+$('#upmore').addEventListener('click', () => openLink(RELEASES));
+$('#ucheck').addEventListener('click', () => { if (upd && upd.dev) AND.switchToRelease(); else if (upd) upd.status === 'available' ? openUpdate() : AND.checkUpdate(); });
 $('#uauto').addEventListener('change', e => { if (upd) { upd.auto = e.target.checked; AND.setAutoUpdate(upd.auto); } });
 $('#uallow').addEventListener('click', () => { if (AND) AND.allowUpdates(); });
 

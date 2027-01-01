@@ -32,6 +32,8 @@ jobs:
           fi
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the release notes list the commits since the previous tag
 
       - name: Derive version from tag
         if: env.IS_TAG == 'true'
@@ -106,12 +108,21 @@ jobs:
         if: env.IS_TAG == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        # 1.2.3-rc.1 is a pre-release: the app's update check (releases/latest) skips it
+        # 1.2.3-rc.1 is a pre-release: the app's update check (releases/latest) skips it.
+        # The app shows these notes when it asks whether to update, so list the commits since the previous release
+        # (GitHub's generated notes list only pull requests). Edit them on GitHub any time; the app reads them live.
         run: |
+          notes="$RUNNER_TEMP/notes.md"
+          prev=$(git describe --tags --abbrev=0 --match '*.*.*' --exclude '*-*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          { echo "## What's new"; git log --no-merges --format='- %s' "${prev:+$prev..}$GITHUB_REF_NAME"; } > "$notes"
+          if [ -n "$prev" ]; then
+            printf '\n**Full Changelog**: %s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME" >> "$notes"
+          fi
+          cat "$notes"
           pre=; case "$VERSION" in *-*) pre=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" $pre \
             --title "Clawdmeter $VERSION" \
-            --generate-notes \
+            --notes-file "$notes" \
             dist/clawdmeter-protik09-$VERSION.apk \
             dist/clawdbridge-install-linux.sh \
             dist/clawdbridge-install-macos.command \

@@ -280,7 +280,10 @@ public class MainActivity extends Activity {
         public void checkUpdate() { runOnUiThread(upd::check); }
 
         @JavascriptInterface
-        public void installUpdate() { runOnUiThread(upd::installNow); }
+        public void installUpdate(String version) { runOnUiThread(() -> upd.installNow(version)); }
+
+        @JavascriptInterface
+        public void declineUpdate() { runOnUiThread(upd::decline); }
 
         /** Dev builds only: replace this build with the latest published release. */
         @JavascriptInterface
