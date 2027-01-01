@@ -1,0 +1,20 @@
+[project]
+name = "clawdmeter-android"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Protik Banerji", email = "protik09@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "bleak>=3.1.0",
+    "zeroconf>=0.154.1",
+]
+
+[project.scripts]
+clawdmeter-android = "clawdmeter_android:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
