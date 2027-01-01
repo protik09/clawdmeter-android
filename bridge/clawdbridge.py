@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["bleak", "zeroconf"]
+# dependencies = [
+#     "bleak", "zeroconf",
+#     "pystray; sys_platform != 'linux'", "pillow; sys_platform != 'linux'",
+#     "dbus-fast; sys_platform == 'linux'",
+# ]
 # ///
 """Clawdmeter bridge: Claude Code usage, activity and alerts for the Clawdmeter phone app.
 
@@ -16,11 +20,12 @@ Usage: GET https://api.anthropic.com/api/oauth/usage with Claude Code's own toke
 refreshed (an expired token is renewed by `claude -p /usage`, like upstream).
 Activity and alerts: files the `hook` command writes in the state dir (upstream's format).
 
-    clawdbridge.py serve [--port 8787] [--no-ble]
+    clawdbridge.py serve [--port 8787] [--no-ble] [--no-tray]
     clawdbridge.py hook alert|clear|event [event]    Claude Code hook (JSON on stdin)
     clawdbridge.py install | uninstall               hooks + start at login, for this user
     clawdbridge.py selftest
-Optional: bleak (Bluetooth), zeroconf (auto-discovery). Without them, those links are off.
+Optional: bleak (Bluetooth), zeroconf (auto-discovery), and for the tray icon pystray + pillow (Windows,
+macOS) or dbus-fast (Linux). Without them, those parts are off.
 """
 
 import functools
@@ -61,9 +66,8 @@ ASSETS = (
 )  # UI preview (repo only)
 HOST = os.environ.get("CLAWDBRIDGE_NAME") or socket.gethostname().split(".")[0]
 PORT = 8787
-VERSION = (
-    "dev"  # release CI stamps the git tag here, so it matches the APK's versionName
-)
+# Keep this on one line: release CI replaces it with the git tag, so it matches the APK's versionName
+VERSION = "dev"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 ALERT_TEXT = {
     "question": "Question for you",
@@ -821,6 +825,642 @@ def advertise(port, bridge_id):
         time.sleep(60)
 
 
+# ---- updates: a newer GitHub release is offered with its notes; only a yes installs it ------
+
+RELEASE_FEED = (
+    os.environ.get("CLAWDBRIDGE_UPDATE_FEED")  # for trying an update without a release
+    or "https://api.github.com/repos/protik09/clawdmeter-android/releases/latest"
+)
+INSTALLER = "clawdbridge-install-" + (
+    "windows.cmd" if WINDOWS else "macos.command" if MAC else "linux.sh"
+)
+SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(-)?")
+HOUR, DAY = 3600, 86400
+
+
+def is_newer(latest, current):
+    """Is release `latest` newer than `current`? Never for a dev build; 1.2.3 is newer than 1.2.3-rc.1."""
+    a, b = SEMVER.match(latest), SEMVER.match(current)
+    if not a or not b:
+        return False
+    return [*map(int, a.groups()[:3]), not a[4]] > [*map(int, b.groups()[:3]), not b[4]]
+
+
+def plain_notes(md, limit=1500):
+    """Release notes (Markdown) as plain text that fits a dialog."""
+    out = []
+    for line in (md or "").splitlines():
+        s = re.sub(r"\*\*|`", "", line).strip()
+        if not s or s.lower().startswith("full changelog"):
+            continue
+        s = re.sub(r"^[-*] ", "- ", re.sub(r"^#+ *", "", s))
+        if sum(len(x) + 1 for x in out) + len(s) > limit:
+            out.append("...")
+            break
+        out.append(s)
+    return "\n".join(out) or "This release has no notes."
+
+
+def http_get(url):
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "clawdmeter-bridge"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+class Updater:
+    """Like the phone app: checks at start and daily, asks once per version, installs only on a yes."""
+
+    def __init__(self):
+        self.release = None  # a newer one: {version, notes, page, url, digest}
+        self.ask = (
+            None  # set by the tray: ask(text, yes) -> True, False, or None (no answer)
+        )
+        self.asking = threading.Lock()
+        self.skip_file = STATE_DIR / "update-skipped"  # the version "Not now" was for
+
+    def start(self):
+        if SEMVER.match(VERSION):  # not a dev build
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        check_at = ask_at = 0
+        while True:
+            time.sleep(10)  # first, let the network and the tray come up
+            now = time.time()
+            if now >= check_at:
+                try:
+                    self.check()
+                    check_at = now + DAY
+                except Exception as e:
+                    check_at = now + HOUR
+                    log("update check failed:", type(e).__name__, e)
+            if self.release and self.ask and now >= ask_at and not self.skipped():
+                ask_at = now + DAY  # no answer: ask again tomorrow
+                try:
+                    self.offer()
+                except Exception as e:
+                    ask_at = now + HOUR
+                    log("couldn't ask about the update:", type(e).__name__, e)
+
+    def check(self):
+        r = json.loads(http_get(RELEASE_FEED))
+        version = r["tag_name"].removeprefix("v")
+        if not is_newer(version, VERSION):
+            self.release = None
+            return
+        asset = next(a for a in r["assets"] if a["name"] == INSTALLER)
+        if not self.release or self.release["version"] != version:
+            log(f"version {version} is available: {r['html_url']}")
+        self.release = {
+            "version": version,
+            "notes": plain_notes(r.get("body")),
+            "page": r["html_url"],
+            "url": asset["browser_download_url"],
+            "digest": asset.get("digest") or "",
+        }
+
+    def skipped(self):
+        try:
+            return self.skip_file.read_text().strip() == self.release["version"]
+        except OSError:
+            return False
+
+    def offer(self):
+        """Show the notes and ask. Blocks until answered."""
+        rel = self.release  # a yes is to this version, not to one found meanwhile
+        if not rel or not self.ask or not self.asking.acquire(blocking=False):
+            return
+        try:
+            answer = self.ask(
+                f"Version {rel['version']} is available. This computer has {VERSION}.\n\n"
+                f"{rel['notes']}\n\nUpdate the bridge now?",
+                "Update",
+            )
+            if answer is False:
+                self.skip_file.write_text(rel["version"])
+            if not answer:
+                return
+            try:
+                self.install(rel)
+            except Exception as e:
+                log("update failed:", type(e).__name__, e)
+                self.ask(
+                    f"The update to {rel['version']} failed: {e}\n\n"
+                    f"You can install it yourself from {rel['page']}",
+                    None,
+                )
+        finally:
+            self.asking.release()
+
+    def install(self, rel):
+        """Run the release's own installer. It replaces this process with the new version."""
+        import hashlib
+
+        log(f"updating to {rel['version']}")
+        data = http_get(rel["url"])
+        if rel["digest"].startswith("sha256:"):
+            if hashlib.sha256(data).hexdigest() != rel["digest"][7:]:
+                raise ValueError("the download is damaged")
+        folder = STATE_DIR / "update"
+        folder.mkdir(parents=True, exist_ok=True)
+        file = folder / INSTALLER
+        file.write_bytes(data)
+        env = {k: v for k, v in os.environ.items() if k != "__PYVENV_LAUNCHER__"}
+        if WINDOWS:  # in its own window, which shows the progress and the result
+            shell = os.environ.get("COMSPEC", "cmd.exe")
+            subprocess.Popen(
+                [shell, "/c", str(file)],
+                env=env,
+                cwd=HOME,
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            ).wait()
+            return
+        extra = {"CLAWDBRIDGE_AS_ROOT": "1"} if os.getuid() == 0 else {}
+        here = Path(__file__).resolve().parent
+        if not MAC and here.name == "clawdbridge":  # install over this copy
+            extra["XDG_DATA_HOME"] = str(here.parent)
+        cmd = ["sh", str(file)]
+        if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+            # a unit of its own: systemd kills this one, with its children, when the installer restarts it
+            keep = ("PATH", "CLAUDE_CONFIG_DIR", "CLAWDMETER_STATE", "CLAWDBRIDGE_NAME")
+            extra.update({k: env[k] for k in keep if env.get(k)})
+            cmd = [
+                *("systemd-run", "--user", "--collect", "--quiet", "--wait", "--pipe"),
+                *(f"--setenv={k}={v}" for k, v in extra.items()),
+                *cmd,
+            ]
+        out = folder / "update.log"
+        with open(out, "wb") as f:
+            code = subprocess.run(
+                cmd,
+                check=False,
+                env={**env, **extra},
+                cwd=HOME,
+                stdin=subprocess.DEVNULL,
+                stdout=f,
+                stderr=f,
+                start_new_session=True,
+            ).returncode
+        if code:
+            raise RuntimeError(f"the installer stopped (see {out})")
+
+
+def ask_dialog(text, yes):
+    """A dialog on Windows or macOS. No default button, or the safe one: it can pop up while you type."""
+    title = "Clawdmeter bridge"
+    if WINDOWS:
+        import ctypes
+
+        # MB_YESNO | MB_DEFBUTTON2 or MB_OK, with MB_ICONINFORMATION | MB_TOPMOST
+        kind = (0x4 | 0x100 if yes else 0) | 0x40 | 0x40000
+        return ctypes.windll.user32.MessageBoxW(None, text, title, kind) == 6  # IDYES
+    buttons = (
+        f'buttons {{"Not now", "{yes}"}} cancel button "Not now"'
+        if yes
+        else 'buttons {"OK"}'
+    )
+    r = subprocess.run(
+        [
+            *("osascript", "-e", "on run argv", "-e", "activate", "-e"),
+            f"display dialog (item 1 of argv) with title (item 2 of argv) {buttons}",
+            *("-e", "end run", text, title),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode and "-128" not in r.stderr:  # -128: the cancel button
+        raise RuntimeError(r.stderr.strip())
+    return r.returncode == 0
+
+
+# ---- tray icon: shown while the bridge runs, with Restart and Exit -------------------------
+
+CLAWD = """
+............
+............
+..########..
+..#@####@#..
+############
+############
+..########..
+..########..
+..#.#..#.#..
+..#.#..#.#..
+............
+............
+""".split()
+ORANGE, GREY = (217, 119, 87), (140, 140, 140)
+TRAY_REFRESH = 5  # seconds
+before_exit = []  # Windows leaves a dead icon in the tray unless it's taken out first
+
+
+def clawd_rgba(ok, scale):
+    """Clawd as (side, RGBA bytes): orange, or grey while there is no current usage."""
+    px = {
+        ".": bytes(4),
+        "#": bytes((ORANGE if ok else GREY) + (255,)),
+        "@": bytes((0, 0, 0, 255)),
+    }
+    rows = (b"".join(px[c] * scale for c in row) * scale for row in CLAWD)
+    return len(CLAWD) * scale, b"".join(rows)
+
+
+def tray_status(p):
+    """A /state payload -> (usage is current, one line about it)."""
+    if not p["ok"]:
+        err = p.get("err")
+        return not err, f"No usage yet: {err}" if err else "Checking usage..."
+    line = f"Session {p['s']}%, week {p['w']}%"
+    return (False, line + " (out of date)") if p.get("stale") else (True, line)
+
+
+def leave(restart=False):
+    """End this process; with `restart`, a new one takes its place."""
+    if restart and WINDOWS:
+        spawn([sys.executable, *sys.orig_argv[1:]])
+    for f in before_exit:
+        try:
+            f()
+        except Exception:
+            pass
+    if restart and not WINDOWS:  # same pid, so systemd and launchd keep track of it
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+    # a clean exit: systemd and launchd leave it stopped until the next login
+    os._exit(0)
+
+
+def leave_soon(restart=False):
+    """leave(), once the request that asked for it has been answered."""
+    threading.Timer(0.2, leave, [restart]).start()
+
+
+def tray_pystray(engine, title, updater):
+    """Windows' notification area and the macOS menu bar. Blocks; needs the main thread."""
+    import pystray
+    from PIL import Image
+
+    def ui(f, *a):
+        f(*a)
+
+    if MAC:
+        import AppKit
+        from PyObjCTools.AppHelper import callAfter as ui  # AppKit: main thread only
+
+        # an accessory: no Dock icon
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(1)
+
+    def image(ok):
+        side, data = clawd_rgba(ok, 8)
+        return Image.frombytes("RGBA", (side, side), data)
+
+    shown = [True, None]
+
+    def newer():
+        return updater.release and updater.release["version"]
+
+    def show(ok, text):
+        if newer() != shown[1]:
+            shown[1] = newer()
+            icon.update_menu()
+        if ok != shown[0]:
+            icon.icon = image(ok)
+            shown[0] = ok
+        icon.title = f"{title}\n{text}"[:120]  # Windows' limit is 127
+        icon.visible = True
+
+    def refresh(_icon):
+        while True:
+            try:
+                ui(show, *tray_status(engine.payload()))
+            except Exception:  # no taskbar yet (signing in), or Explorer is restarting
+                pass
+            time.sleep(TRAY_REFRESH)
+
+    menu = pystray.Menu(
+        pystray.MenuItem(title, None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            lambda _i: f"Update to {newer()}...",
+            lambda: threading.Thread(target=updater.offer, daemon=True).start(),
+            visible=lambda _i: bool(newer()),
+        ),
+        pystray.MenuItem("Restart", lambda: leave(restart=True)),
+        pystray.MenuItem("Exit", lambda: leave()),
+    )
+    icon = pystray.Icon("clawdbridge", image(True), title, menu)
+    if WINDOWS:
+        before_exit.append(lambda: setattr(icon, "visible", False))
+    updater.ask = ask_dialog
+    icon.run(refresh)
+
+
+def tray_linux(engine, title, updater):
+    """A StatusNotifierItem + com.canonical.dbusmenu on the session bus (KDE, Xfce, Cinnamon, GNOME with
+    the AppIndicator extension). No display needed: a systemd service starts before there is one."""
+    import asyncio
+    import html
+
+    from dbus_fast import Message, MessageType, Variant
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.constants import PropertyAccess
+    from dbus_fast.service import (
+        ServiceInterface,
+        dbus_method,
+        dbus_property,
+        dbus_signal,
+    )
+
+    watcher = "org.kde.StatusNotifierWatcher"
+    notes = "org.freedesktop.Notifications"
+    status = [True, "Starting...", None]  # usage is current, text, newer version
+
+    def prop():
+        return dbus_property(access=PropertyAccess.READ)
+
+    def pixmaps():
+        out = []
+        for scale in (2, 4):
+            side, rgba = clawd_rgba(status[0], scale)
+            argb = b"".join(
+                rgba[i + 3 : i + 4] + rgba[i : i + 3] for i in range(0, len(rgba), 4)
+            )
+            out.append([side, side, argb])
+        return out
+
+    # D-Bus signatures are written as annotations, which linters take for names
+    class Item(ServiceInterface):
+        @prop()
+        def Category(self) -> "s":  # noqa: F821
+            return "ApplicationStatus"
+
+        @prop()
+        def Id(self) -> "s":  # noqa: F821
+            return "clawdbridge"
+
+        @prop()
+        def Title(self) -> "s":  # noqa: F821
+            return title
+
+        @prop()
+        def Status(self) -> "s":  # noqa: F821
+            return "Active"
+
+        @prop()
+        def IconName(self) -> "s":  # noqa: F821
+            return ""
+
+        @prop()
+        def IconPixmap(self) -> "a(iiay)":  # noqa: F821
+            return pixmaps()
+
+        @prop()
+        def ToolTip(self) -> "(sa(iiay)ss)":  # noqa: F722
+            return ["", [], title, status[1]]
+
+        @prop()
+        def ItemIsMenu(self) -> "b":  # noqa: F821
+            return True
+
+        @prop()
+        def Menu(self) -> "o":  # noqa: F821
+            return "/MenuBar"
+
+        @dbus_signal()
+        def NewIcon(self):
+            pass
+
+        @dbus_signal()
+        def NewToolTip(self):
+            pass
+
+    def items():
+        return {
+            0: {"children-display": Variant("s", "submenu")},
+            1: {"label": Variant("s", title), "enabled": Variant("b", False)},
+            2: {
+                # an underscore would mark a keyboard shortcut
+                "label": Variant("s", status[1].replace("_", "__")),
+                "enabled": Variant("b", False),
+            },
+            3: {"type": Variant("s", "separator")},
+            **(
+                {6: {"label": Variant("s", f"Update to {status[2]}...")}}
+                if status[2]
+                else {}
+            ),
+            4: {"label": Variant("s", "Restart")},
+            5: {"label": Variant("s", "Exit")},
+        }
+
+    def clicked(item, event):
+        if event == "clicked" and item in (4, 5):
+            leave_soon(restart=item == 4)
+        elif event == "clicked" and item == 6:
+            threading.Thread(target=offer, daemon=True).start()
+
+    def offer():
+        try:
+            updater.offer()
+        except Exception as e:  # no notification service
+            log("couldn't ask about the update:", type(e).__name__, e)
+
+    class Menu(ServiceInterface):
+        revision = 1
+
+        @prop()
+        def Version(self) -> "u":  # noqa: F821
+            return 3
+
+        @prop()
+        def TextDirection(self) -> "s":  # noqa: F821
+            return "ltr"
+
+        @prop()
+        def Status(self) -> "s":  # noqa: F821
+            return "normal"
+
+        @prop()
+        def IconThemePath(self) -> "as":  # noqa: F722
+            return []
+
+        @dbus_method()
+        def GetLayout(self, parent: "i", depth: "i", names: "as") -> "u(ia{sv}av)":  # noqa: F722, F821
+            every = items()
+            kids = [
+                Variant("(ia{sv}av)", [i, every[i], []])
+                for i in every
+                if i and parent == 0 and depth != 0
+            ]
+            return self.revision, [parent, every.get(parent, {}), kids]
+
+        @dbus_method()
+        def GetGroupProperties(self, ids: "ai", names: "as") -> "a(ia{sv})":  # noqa: F722, F821
+            return [[i, v] for i, v in items().items() if not ids or i in ids]
+
+        @dbus_method()
+        def GetProperty(self, item: "i", name: "s") -> "v":  # noqa: F821
+            return items().get(item, {}).get(name, Variant("s", ""))
+
+        @dbus_method()
+        def Event(self, item: "i", event: "s", data: "v", when: "u"):  # noqa: F821
+            clicked(item, event)
+
+        @dbus_method()
+        def EventGroup(self, events: "a(isvu)") -> "ai":  # noqa: F821
+            for item, event, _data, _when in events:
+                clicked(item, event)
+            return []
+
+        @dbus_method()
+        def AboutToShow(self, item: "i") -> "b":  # noqa: F821
+            return False
+
+        @dbus_method()
+        def AboutToShowGroup(self, ids: "ai") -> "aiai":  # noqa: F821
+            return [], []
+
+        @dbus_signal()
+        def LayoutUpdated(self) -> "ui":  # noqa: F821
+            return self.revision, 0
+
+    async def session(address):
+        bus = await MessageBus(bus_address=address).connect()
+        item, menu = Item("org.kde.StatusNotifierItem"), Menu("com.canonical.dbusmenu")
+        name, host = f"org.kde.StatusNotifierItem-{os.getpid()}-1", None
+
+        async def call(dest, path, member, signature="", *body):
+            msg = Message(
+                destination=dest,
+                path=path,
+                interface=dest,
+                member=member,
+                signature=signature,
+                body=list(body),
+            )
+            return await asyncio.wait_for(bus.call(msg), 10)
+
+        # questions are notifications with buttons: unlike a dialog, they need no display
+        answers, loop = {}, asyncio.get_running_loop()
+
+        def on_signal(m):
+            if m.message_type != MessageType.SIGNAL or m.interface != notes:
+                return
+            if m.member == "ActionInvoked" and m.body[0] in answers:
+                answers.pop(m.body[0]).set_result(m.body[1] == "yes")
+            elif m.member == "NotificationClosed" and m.body[0] in answers:
+                answers.pop(m.body[0]).set_result(None)  # no answer
+
+        async def notify(text, yes):
+            path = "/org/freedesktop/Notifications"
+            r = await call(notes, path, "GetCapabilities")
+            if r.message_type != MessageType.METHOD_RETURN:
+                raise RuntimeError(r.body[0] if r.body else r.error_name)
+            if "actions" not in r.body[0]:
+                yes = None
+            if "body-markup" in r.body[0]:
+                text = html.escape(text, quote=False)
+            r = await call(
+                notes,
+                path,
+                "Notify",
+                "susssasa{sv}i",
+                *("Clawdmeter bridge", 0, "", "Clawdmeter bridge", text),
+                ["yes", yes, "no", "Not now"] if yes else [],
+                {},
+                0 if yes else -1,  # a question stays until it's answered
+            )
+            if r.message_type != MessageType.METHOD_RETURN:
+                raise RuntimeError(r.body[0] if r.body else r.error_name)
+            if not yes:
+                return None
+            answers[r.body[0]] = loop.create_future()
+            return await answers[r.body[0]]
+
+        try:
+            bus.export("/StatusNotifierItem", item)
+            bus.export("/MenuBar", menu)
+            await bus.request_name(name)
+            bus.add_message_handler(on_signal)
+            await call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "AddMatch",
+                "s",
+                f"type='signal',interface='{notes}'",
+            )
+            updater.ask = lambda *a: asyncio.run_coroutine_threadsafe(
+                notify(*a), loop
+            ).result()
+            while bus.connected:
+                rel = updater.release
+                new = [*tray_status(engine.payload()), rel and rel["version"]]
+                if new != status:
+                    status[:] = new
+                    menu.revision += 1
+                    item.NewIcon()
+                    item.NewToolTip()
+                    menu.LayoutUpdated()
+                # the desktop's tray comes and goes with logins and shell restarts
+                r = await call(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "GetNameOwner",
+                    "s",
+                    watcher,
+                )
+                owner = (
+                    r.body[0] if r.message_type == MessageType.METHOD_RETURN else None
+                )
+                if owner and owner != host:
+                    r = await call(
+                        watcher,
+                        "/StatusNotifierWatcher",
+                        "RegisterStatusNotifierItem",
+                        "s",
+                        name,
+                    )
+                    if r.message_type != MessageType.METHOD_RETURN:
+                        owner = None  # not ready: try again
+                host = owner
+                await asyncio.sleep(TRAY_REFRESH)
+        finally:
+            updater.ask = None
+            for a in answers.values():
+                a.cancel()
+            bus.disconnect()
+
+    async def main():
+        address = (
+            os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            or f"unix:path=/run/user/{os.getuid()}/bus"  # cron sets no environment
+        )
+        last = None
+        while True:
+            try:
+                await session(address)
+            except Exception as e:  # headless, or logged out: wait for a session bus
+                why = f"{type(e).__name__}: {e}"
+                if why != last:
+                    log(f"tray icon: no session bus ({why}); will keep trying")
+                last = why
+            await asyncio.sleep(30)
+
+    asyncio.run(main())
+
+
+def tray(engine, port, updater):
+    title = f"Clawdmeter bridge {VERSION} (port {port})"
+    try:
+        (tray_pystray if WINDOWS or MAC else tray_linux)(engine, title, updater)
+    except ImportError as e:
+        log(f"{e.name or e} not installed: no tray icon")
+    except Exception as e:  # the bridge works without it
+        log("tray icon:", type(e).__name__, e)
+
+
 def quit_running(port=PORT):
     """Ask a bridge already on this port to exit (reinstall / second start); leave other servers alone."""
     import urllib.request
@@ -846,12 +1486,19 @@ def quit_running(port=PORT):
         time.sleep(0.25)
 
 
-def serve(port, ble=True):
+def serve(port, ble=True, icon=True):
+    import signal
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    for p in range(port, port + 10):  # a bridge left over on a fallback port too
-        quit_running(p)
+    # a bridge left over on a fallback port too; at once, as Windows takes 2 s to refuse each connection
+    asks = [
+        threading.Thread(target=quit_running, args=(p,)) for p in range(port, port + 10)
+    ]
+    for t in asks:
+        t.start()
+    for t in asks:
+        t.join()
     engine = Engine()
 
     class Handler(SimpleHTTPRequestHandler):
@@ -888,7 +1535,7 @@ def serve(port, ble=True):
                 and self.headers.get("X-Clawdbridge") == "quit"
             ):
                 self.json({"ok": True})
-                threading.Timer(0.2, os._exit, [0]).start()
+                leave_soon()
                 return
             self.send_error(404)
 
@@ -922,7 +1569,14 @@ def serve(port, ble=True):
     log(
         f"Clawdmeter bridge '{HOST}' on :{port} (state {STATE_DIR}, claude {CLAUDE_DIR})"
     )
-    server.serve_forever()
+    updater = Updater()
+    updater.start()
+    if not icon:
+        return server.serve_forever()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C, whatever the icon waits on
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tray(engine, port, updater)
+    threading.Event().wait()  # no icon: keep serving
 
 
 # ---- install: Claude Code hooks + start at login ------------------------------------------
@@ -1134,7 +1788,9 @@ WantedBy=default.target
     if on and not cron:
         desktop.parent.mkdir(parents=True, exist_ok=True)
         desktop.write_text(
-            f"[Desktop Entry]\nType=Application\nName=Clawdmeter bridge\nExec={quoted}\nTerminal=false\n"
+            f"[Desktop Entry]\nType=Application\nName=Clawdmeter bridge\n"
+            "Comment=Claude Code usage for the Clawdmeter phone app\n"
+            f"Exec={quoted}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
         )
     else:
         desktop.unlink(missing_ok=True)
@@ -1174,7 +1830,7 @@ def autostart_mac(on, cmd):
   <key>Label</key><string>com.clawdmeter.bridge</string>
   <key>ProgramArguments</key><array>{args}</array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>StandardErrorPath</key><string>{escape(str(STATE_DIR / "bridge.log"))}</string>
 </dict></plist>
 """)
@@ -1184,9 +1840,40 @@ def autostart_mac(on, cmd):
     )
 
 
+def named_exe(py):
+    """A copy of the venv's pythonw.exe called Clawdbridge.exe: Task Manager lists startup apps by file name."""
+    exe = py.with_name("Clawdbridge.exe")
+    try:
+        shutil.copy2(py, exe)
+    except OSError:  # still in use by the bridge that was just told to exit: same file
+        pass
+    try:
+        ok = subprocess.run([str(exe), "-c", "pass"], check=False, timeout=30)
+        return exe if ok.returncode == 0 else py
+    except (OSError, subprocess.SubprocessError):
+        return py
+
+
+def startup_disabled():
+    """Turned off in Task Manager or Settings (Startup apps)? Windows keeps that next to the Run key."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        ) as k:
+            v = winreg.QueryValueEx(k, "Clawdbridge")[0]
+            return bool(v and v[0] & 1)
+    except (OSError, TypeError):
+        return False
+
+
 def autostart_windows(on, cmd):
     import winreg
 
+    if on and Path(cmd[0]).name.lower() == "pythonw.exe":
+        cmd = [str(named_exe(Path(cmd[0]))), *cmd[1:]]
     with winreg.OpenKey(
         winreg.HKEY_CURRENT_USER,
         r"Software\Microsoft\Windows\CurrentVersion\Run",
@@ -1204,7 +1891,15 @@ def autostart_windows(on, cmd):
                 pass
     if on:
         spawn(cmd)
-        return "starts at sign-in from HKCU Run (Clawdbridge), and is running now"
+        if startup_disabled():
+            return (
+                "is running now, but you turned off its start at sign-in: to turn it on again, enable"
+                "\n    Clawdbridge in Task Manager, Startup apps"
+            )
+        return (
+            "starts at sign-in, and is running now"
+            "\n    (to turn that off or on: Task Manager, Startup apps, Clawdbridge)"
+        )
 
 
 def nat_note():
@@ -1281,6 +1976,7 @@ Clawdmeter bridge installed for '{HOST}'.
 On the phone, open Clawdmeter and long-press the clock:
   Wi-Fi      this computer shows up by itself; or add one of: {ips} (port {PORT})
   Bluetooth  choose Bluetooth; this computer connects when it sees the phone
+Its icon in the {"menu bar" if MAC else "system tray"} shows that it's running, with Restart and Exit in its menu.
 Restart any open Claude Code sessions so they pick up the hooks.{nat_note()}
 Uninstall: "{py}" "{script}" uninstall""")
 
@@ -1633,6 +2329,29 @@ def selftest():
             finally:
                 os.environ.clear()
                 os.environ.update(env)
+    # updates: which versions are newer, and the notes as plain text
+    order = ["0.6.1", "0.7.0-rc.1", "0.7.0", "0.10.0", "1.0.0"]
+    for i, old in enumerate(order):
+        for j, new in enumerate(order):
+            assert is_newer("v" + new, old) == (j > i), (new, old)
+    assert not is_newer("1.0.0", "dev") and not is_newer("nightly", "1.0.0")
+    md = "## What's new\r\n* **Tray** `icon`\n- b\n\n**Full Changelog**: https://x"
+    assert plain_notes(md) == "What's new\n- Tray icon\n- b"
+    assert plain_notes("- a\n" * 999, 20).endswith("- a\n...") and plain_notes(None)
+
+    # tray icon: what it says, and its pixels
+    assert tray_status({"ok": False}) == (True, "Checking usage...")
+    assert tray_status({"ok": False, "err": "x"}) == (False, "No usage yet: x")
+    used = {"ok": True, "s": 5, "w": 7}
+    assert tray_status(used) == (True, "Session 5%, week 7%")
+    assert tray_status({**used, "stale": 1}) == (
+        False,
+        "Session 5%, week 7% (out of date)",
+    )
+    for good, colour in ((True, ORANGE), (False, GREY)):
+        side, rgba = clawd_rgba(good, 2)
+        assert side == 24 and len(rgba) == 24 * 24 * 4 and rgba[:4] == bytes(4)
+        assert rgba[8 * 24 * 4 :][:4] == bytes(colour + (255,))
     from types import SimpleNamespace as NS
 
     assert is_phone(NS(service_uuids=[SVC.upper()], manufacturer_data={}))
@@ -1661,6 +2380,7 @@ if __name__ == "__main__":
         serve(
             int(args[args.index("--port") + 1]) if "--port" in args else PORT,
             ble="--no-ble" not in args,
+            icon="--no-tray" not in args,
         )
     else:
         sys.exit(__doc__)

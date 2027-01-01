@@ -46,6 +46,20 @@ jobs:
           sed -i "s/^VERSION = .*/VERSION = \"$V\"  # release CI stamps the git tag here, so it matches the APK's versionName/" bridge/clawdbridge.py
           grep -n '^VERSION = ' bridge/clawdbridge.py
 
+      # v0.6.1 shipped a bridge that the stamp above had broken: run the stamped file, as users would, before releasing
+      - name: Check the stamped bridge runs
+        if: env.IS_TAG == 'true'
+        run: |
+          python3 bridge/clawdbridge.py selftest
+          export CLAWDMETER_STATE="$RUNNER_TEMP/bridge-state" CLAUDE_CONFIG_DIR="$RUNNER_TEMP/no-claude"
+          python3 bridge/clawdbridge.py serve --port 8901 --no-ble --no-tray &
+          for _ in $(seq 20); do
+            if curl -fsS -m 2 http://127.0.0.1:8901/state | grep '"dev":'; then ok=1; break; fi
+            sleep 1
+          done
+          kill %1
+          [ -n "${ok:-}" ] || { echo "The stamped bridge didn't answer"; exit 1; }
+
       # JDK 17 is in the runner's tool cache, so this is a lookup, not a download. No `cache: gradle` here:
       # setup-gradle below owns the Gradle cache.
       - uses: actions/setup-java@v4
@@ -103,6 +117,17 @@ jobs:
 
       - name: Build bridge installers and collect dist/
         run: python3 bridge/build_installers.py
+
+      - name: Check the installers contain the stamped bridge
+        if: env.IS_TAG == 'true'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          bridge = Path("bridge/clawdbridge.py").read_text().rstrip("\n")
+          for f in sorted(Path("dist").glob("clawdbridge-install-*")):
+              assert bridge in f.read_text(), f"{f} doesn't contain the stamped bridge"
+              print("ok", f)
+          PY
 
       - name: Publish GitHub Release
         if: env.IS_TAG == 'true'

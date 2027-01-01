@@ -14,9 +14,39 @@ Download the latest files from the [Releases page](https://github.com/protik09/c
 | macOS | `clawdbridge-install-macos.command` | double-click (or `sh clawdbridge-install-macos.command`) |
 | Windows | `clawdbridge-install-windows.cmd` | double-click |
 
+### The tray icon
+
+While the bridge runs, a small Clawd sits in the system tray (Windows, Linux) or the menu bar (macOS). It turns grey
+when the bridge runs but has no current usage; its tooltip (on Linux also its menu) says why. Its menu has:
+
+- **Update to ...:** only when there's a newer version; see [*Updates*](#updates).
+- **Restart:** starts the bridge afresh.
+- **Exit:** stops the bridge, and its icon, until you next sign in. To start it sooner, run the installer again.
+
+On Windows a new icon may start out behind the taskbar's **^**; drag it out to keep it in view. On Linux the desktop
+needs a StatusNotifier tray: KDE, Cinnamon and Xfce have one, and GNOME needs the AppIndicator extension (Ubuntu
+includes it). Without one, the bridge works the same, just without an icon.
+
+### Start at login
+
+The installer turns this on, in the place each system's own tools manage:
+
+| System | Turn it off or on in | Entry |
+|---|---|---|
+| Windows | Task Manager → Startup apps (or Settings → Apps → Startup) | `Clawdbridge` |
+| macOS | System Settings → General → Login Items, *Allow in the Background* (it may be listed as Python) | `com.clawdmeter.bridge` LaunchAgent |
+| Linux with systemd | `systemctl --user disable clawdbridge` (or `enable`) | `clawdbridge.service` user unit |
+| Linux without systemd | `crontab -e`, or the desktop's startup applications | see *Platform notes* below |
+
 ### Updates
 
-The app checks the Releases page when it starts and once a day. When there's a new version it shows the release
+**The bridge** checks the Releases page when it starts and once a day. When there's a new version it shows the release
+notes and asks: a dialog on Windows and macOS, a notification with buttons on Linux. Nothing is installed until you
+choose *Update* (*Yes* on Windows), which downloads and runs that release's installer. After *Not now* (*No*) it
+doesn't ask about that version again, but the icon's menu keeps *Update to ...*. Without a desktop it only writes the
+new version to its log. Bridges up to 0.6.1 don't check: run the new installer once.
+
+**The app** checks the Releases page when it starts and once a day. When there's a new version it shows the release
 notes and asks; nothing is installed until you tap *Update*, every time.
 
 - **Not now:** it doesn't ask about that version again, but a dot on ☰ says it's waiting, and ☰ → *Update* opens the
@@ -99,6 +129,7 @@ own debug key. `CLAWDMETER_KEYSTORE` and `CLAWDMETER_KEYSTORE_PASSWORD` override
 without publishing one, build two versions against a local feed, e.g.
 `-PappVersion=0.4.1 -PappVersionCode=401 -PupdateFeed=http://127.0.0.1:8765/latest.json`. Then serve a copy of
 GitHub's `releases/latest` JSON there, pointing at the newer APK, and run `adb reverse tcp:8765 tcp:8765`.
+For the bridge, set `VERSION` to a version number and run `serve` with `CLAWDBRIDGE_UPDATE_FEED` set to such a feed.
 
 ## License
 

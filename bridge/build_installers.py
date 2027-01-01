@@ -56,6 +56,9 @@ if [ -x "$uv" ]; then
     "$uv" pip install -q --python "$py" -U zeroconf || say "  (zeroconf didn't install: enter this computer's address on the phone)"
     if [ "$os" = linux ]; then  # macOS: Bluetooth needs an app bundle with a usage description; Wi-Fi only
       "$uv" pip install -q --python "$py" -U bleak || say "  (bleak didn't install: Bluetooth link off, Wi-Fi works)"
+      "$uv" pip install -q --python "$py" -U dbus-fast || say "  (dbus-fast didn't install: no tray icon)"
+    else
+      "$uv" pip install -q --python "$py" -U pystray pillow || say "  (pystray didn't install: no menu bar icon)"
     fi
   fi
 fi
@@ -63,6 +66,8 @@ if [ -z "$py" ] && command -v python3 >/dev/null 2>&1 && python3 -c 'import sys;
   if python3 -m venv "$dir/venv" >/dev/null 2>&1; then
     py="$dir/venv/bin/python"
     "$py" -m pip install -q -U zeroconf bleak >/dev/null 2>&1 || say "  (extras didn't install: Wi-Fi with a typed address only)"
+    icon=dbus-fast; [ "$os" = linux ] || icon="pystray pillow"
+    "$py" -m pip install -q -U $icon >/dev/null 2>&1 || say "  ($icon didn't install: no tray icon)"
   else
     py="$(command -v python3)"; say "  (no venv module: Wi-Fi with a typed address only)"
   fi
@@ -106,7 +111,7 @@ $dir = Join-Path $env:LOCALAPPDATA 'clawdbridge'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Write-Host "Installing the Clawdmeter bridge into $dir"
 try {  # a running bridge holds its files open: ask it to exit
-  Invoke-WebRequest -UseBasicParsing -Method Post -TimeoutSec 2 http://127.0.0.1:8787/quit | Out-Null
+  Invoke-WebRequest -UseBasicParsing -Method Post -Headers @{'X-Clawdbridge' = 'quit'} -TimeoutSec 2 http://127.0.0.1:8787/quit | Out-Null
   Start-Sleep -Seconds 2
 } catch {}
 $bridge = @'
@@ -130,6 +135,8 @@ if (Test-Path $uv) {
     if ($LASTEXITCODE) { Write-Host "  (zeroconf didn't install: enter this computer's address on the phone)" }
     & $uv pip install -q --python $python -U bleak
     if ($LASTEXITCODE) { Write-Host "  (bleak didn't install: Bluetooth link off, Wi-Fi works)" }
+    & $uv pip install -q --python $python -U pystray pillow
+    if ($LASTEXITCODE) { Write-Host "  (pystray didn't install: no tray icon)" }
   }
 }
 if (-not $python -and (Get-Command py -ErrorAction SilentlyContinue)) {
@@ -137,7 +144,7 @@ if (-not $python -and (Get-Command py -ErrorAction SilentlyContinue)) {
   & py -3 -m venv "$dir\venv"
   if ($LASTEXITCODE -eq 0) {
     $python = "$dir\venv\Scripts\python.exe"
-    & $python -m pip install -q -U zeroconf bleak
+    & $python -m pip install -q -U zeroconf bleak pystray pillow
   }
 }
 if (-not $python) {
