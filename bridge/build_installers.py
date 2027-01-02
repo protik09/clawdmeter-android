@@ -18,7 +18,7 @@ DIST = HERE.parent / "dist"
 SH = r"""#!/bin/sh
 # Clawdmeter bridge installer for Linux and macOS. Run: sh <this file>
 # Installs for this user only, into one folder: the bridge (Wi-Fi + Bluetooth link to the Clawdmeter
-# phone app), the Claude Code hooks it needs, and start at login. Uninstall: see the last lines printed.
+# phone app), the Claude Code hooks it needs, and start at login. Uninstall: run the command it prints.
 set -eu
 say() { printf '%s\n' "$@"; }
 if [ "$(id -u)" = 0 ] && [ -z "${CLAWDBRIDGE_AS_ROOT:-}" ]; then
@@ -76,24 +76,34 @@ fi
 "$py" "$dir/clawdbridge.py" install
 
 if [ "$os" = linux ]; then  # the phone needs TCP 8787 (and mDNS, UDP 5353) to reach this computer
-  fw=""
+  fw="" kind=""
   if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    kind=firewalld rules="port=8787/tcp service=mdns"
     fw="sudo firewall-cmd --permanent --add-port=8787/tcp --add-service=mdns && sudo firewall-cmd --reload"
   elif grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
+    kind=ufw rules="8787/tcp 5353/udp"
     fw="sudo ufw allow 8787/tcp && sudo ufw allow 5353/udp"
   fi
+  open_ports() {  # notes each rule that wasn't there yet in $dir/firewall, for the uninstaller
+    for rule in $rules; do
+      if [ "$kind" = ufw ]; then out="$(sudo env LC_ALL=C ufw allow "$rule" 2>&1)" || { say "$out"; return 1; }
+      else out="$(sudo env LC_ALL=C firewall-cmd --permanent "--add-$rule" 2>&1)" || { say "$out"; return 1; }; fi
+      say "$out"
+      case "$out" in *Skipping*|*ALREADY_ENABLED*) ;; *) say "$kind $rule" >> "$dir/firewall" ;; esac
+    done
+    [ "$kind" = ufw ] || sudo firewall-cmd --reload
+  }
   if [ -n "$fw" ]; then
     say "" "A firewall is on. If the phone can't find or reach this computer, run:" "  $fw"
     if [ -t 0 ]; then
       printf 'Run it now? (asks for your password) [y/N] '
       read -r answer || answer=""
-      case "$answer" in y|Y|yes) sh -c "$fw" || say "That didn't work; run the command above yourself." ;; esac
+      case "$answer" in y|Y|yes) open_ports || say "That didn't work; run the command above yourself." ;; esac
     fi
   fi
 else
   say "" "If macOS asks whether Python may accept incoming connections, choose Allow."
 fi
-say "Remove everything: run the uninstall line above, then delete \"$dir\"."
 """
 
 CMD = r"""<# : Clawdmeter bridge installer for Windows: double-click this file.
@@ -154,7 +164,6 @@ if (-not $python) {
 & $python (Join-Path $dir 'clawdbridge.py') install
 Write-Host ''
 Write-Host 'If Windows asks whether Python may use the network, allow Private networks so the phone can connect.'
-Write-Host "Remove everything: run the uninstall line above, then delete $dir"
 """
 
 

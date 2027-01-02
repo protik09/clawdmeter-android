@@ -61,6 +61,22 @@ notes and asks; nothing is installed until you tap *Update*, every time.
   signed with a throwaway key, and Android only replaces an app with one signed by the same key. This resets the
   app's settings.
 
+### Uninstall the bridge
+
+| System | How |
+|---|---|
+| Windows | Settings → Apps → Installed apps → *Clawdmeter bridge* → Uninstall |
+| macOS | `cd ~/Library/"Application Support"/clawdbridge && venv/bin/python clawdbridge.py uninstall` |
+| Linux | `cd ~/.local/share/clawdbridge && venv/bin/python clawdbridge.py uninstall` |
+
+- **Bridges up to 0.7.0** don't delete their own files: run the current installer once, then uninstall.
+- **Firewall rules:** Windows asks for permission to remove the bridge's rules; Linux asks for your password, and only
+  the rules that the installer added are removed. If you say no, it tells you how to remove them yourself. Linux
+  installers up to 0.7.0 kept no note of their rules: use `sudo ufw delete allow 8787/tcp`, or
+  `sudo firewall-cmd --permanent --remove-port=8787/tcp && sudo firewall-cmd --reload`. On macOS, if you turned the
+  firewall on, remove Python in System Settings → Network → Firewall → Options.
+- **Left in place:** `settings.json.bak-clawdbridge`, the backup of your Claude Code settings from before the install.
+
 ## Links
 
 - **Platform notes:**

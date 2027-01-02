@@ -22,7 +22,8 @@ Activity and alerts: files the `hook` command writes in the state dir (upstream'
 
     clawdbridge.py serve [--port 8787] [--no-ble] [--no-tray]
     clawdbridge.py hook alert|clear|event [event]    Claude Code hook (JSON on stdin)
-    clawdbridge.py install | uninstall               hooks + start at login, for this user
+    clawdbridge.py install                           hooks + start at login, for this user
+    clawdbridge.py uninstall                         undo that, and delete the bridge and its logs
     clawdbridge.py selftest
 Optional: bleak (Bluetooth), zeroconf (auto-discovery), and for the tray icon pystray + pillow (Windows,
 macOS) or dbus-fast (Linux). Without them, those parts are off.
@@ -1486,12 +1487,8 @@ def quit_running(port=PORT):
         time.sleep(0.25)
 
 
-def serve(port, ble=True, icon=True):
-    import signal
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    # a bridge left over on a fallback port too; at once, as Windows takes 2 s to refuse each connection
+def quit_all(port=PORT):
+    """Also a bridge on a fallback port; at once, as Windows takes 2 s to refuse each connection."""
     asks = [
         threading.Thread(target=quit_running, args=(p,)) for p in range(port, port + 10)
     ]
@@ -1499,6 +1496,14 @@ def serve(port, ble=True, icon=True):
         t.start()
     for t in asks:
         t.join()
+
+
+def serve(port, ble=True, icon=True):
+    import signal
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    quit_all(port)
     engine = Engine()
 
     class Handler(SimpleHTTPRequestHandler):
@@ -1658,10 +1663,16 @@ def set_hooks(path, prefix):
         shutil.copy2(path, bak)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
-    if path.exists():
-        shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except OSError:  # a read-only leftover would block the next try on Windows
+        if tmp.exists():
+            tmp.chmod(0o600)
+            tmp.unlink()
+        raise
 
 
 def spawn(cmd):
@@ -1777,6 +1788,9 @@ WantedBy=default.target
         )
         unit.unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    elif not on:  # installed with systemd, but unreachable here (su, a container...)
+        (unit.parent / "default.target.wants" / unit.name).unlink(missing_ok=True)
+        unit.unlink(missing_ok=True)
     # no systemd user session (OpenRC, runit, sysvinit, containers...): cron works headless too
     cron = (
         on
@@ -1854,19 +1868,79 @@ def named_exe(py):
         return py
 
 
+WIN_KEY = r"Software\Microsoft\Windows\CurrentVersion"  # in HKEY_CURRENT_USER
+RUN_KEY = WIN_KEY + r"\Run"
+STARTUP_KEY = WIN_KEY + r"\Explorer\StartupApproved\Run"
+UNINSTALL_KEY = WIN_KEY + r"\Uninstall\Clawdbridge"
+NOTICE_KEY = WIN_KEY + r"\RunNotification"
+TRAY_KEY = r"Control Panel\NotifyIconSettings"
+FIREWALL_KEY = (  # in HKEY_LOCAL_MACHINE
+    r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+)
+
+
 def startup_disabled():
     """Turned off in Task Manager or Settings (Startup apps)? Windows keeps that next to the Run key."""
     import winreg
 
     try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-        ) as k:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY) as k:
             v = winreg.QueryValueEx(k, "Clawdbridge")[0]
             return bool(v and v[0] & 1)
     except (OSError, TypeError):
         return False
+
+
+def list_in_settings(cmd):
+    """An entry in Windows' Installed apps, whose Uninstall button runs `cmd`."""
+    import winreg
+
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as k:
+        for name, v in {
+            "DisplayName": "Clawdmeter bridge",
+            "DisplayVersion": VERSION,
+            "Publisher": "protik09",
+            "InstallLocation": str(Path(__file__).resolve().parent),
+            "UninstallString": subprocess.list2cmdline(cmd),
+        }.items():
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, v)
+        for name in ("NoModify", "NoRepair"):
+            winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, 1)
+
+
+def forget_in_registry(here):
+    """What's left there once autostart is off: our Installed apps entry, and what Windows noted about us."""
+    import winreg
+
+    hkcu = winreg.HKEY_CURRENT_USER
+    for key, value in (
+        (STARTUP_KEY, "Clawdbridge"),  # the Startup apps switch
+        (NOTICE_KEY, "StartupTNotiClawdbridge"),  # "a startup app was added" was shown
+    ):
+        try:
+            with winreg.OpenKey(hkcu, key, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, value)
+        except OSError:  # not there
+            pass
+    gone = [UNINSTALL_KEY]
+    try:
+        with winreg.OpenKey(hkcu, TRAY_KEY) as k:  # a subkey per program with an icon
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                sub = winreg.EnumKey(k, i)
+                try:
+                    with winreg.OpenKey(k, sub) as icon:
+                        exe = winreg.QueryValueEx(icon, "ExecutablePath")[0]
+                except OSError:
+                    continue
+                if Path(str(exe)).is_relative_to(here):
+                    gone.append(rf"{TRAY_KEY}\{sub}")
+    except OSError:  # Windows 10
+        pass
+    for key in gone:
+        try:
+            winreg.DeleteKey(hkcu, key)
+        except OSError:
+            pass
 
 
 def autostart_windows(on, cmd):
@@ -1875,10 +1949,7 @@ def autostart_windows(on, cmd):
     if on and Path(cmd[0]).name.lower() == "pythonw.exe":
         cmd = [str(named_exe(Path(cmd[0]))), *cmd[1:]]
     with winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER,
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-        0,
-        winreg.KEY_SET_VALUE,
+        winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
     ) as k:
         if on:
             winreg.SetValueEx(
@@ -1921,7 +1992,7 @@ Chromebook's own address on the phone."""
     return ""
 
 
-def install(on=True):
+def install():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     py, script = Path(sys.executable), Path(__file__).resolve()
     bg = (
@@ -1932,39 +2003,36 @@ def install(on=True):
     settings = CLAUDE_DIR / "settings.json"
     prefix = f'"{py.as_posix()}" "{script.as_posix()}"'
     try:
-        set_hooks(settings, prefix if on else None)
-        hooks = (
-            f"Claude Code hooks added to {settings} (backup: settings.json.bak-clawdbridge)"
-            if on
-            else f"hooks taken out of {settings}"
-        )
+        set_hooks(settings, prefix)
+        hooks = f"Claude Code hooks added to {settings} (backup: settings.json.bak-clawdbridge)"
     except (
         OSError
     ) as e:  # e.g. home-manager's settings.json: a link into the read-only /nix/store
-        hooks = f"{settings} can't be written ({e.strerror or e}): "
-        hooks += (
+        hooks = (
+            f"{settings} can't be written ({e.strerror or e}): "
             "add these to whatever manages it (home-manager...), then run this again:\n"
             + json.dumps({"hooks": our_hooks(prefix)}, indent=2)
-            if on
-            else "remove the clawdbridge.py hook entries from it yourself"
         )
     keep = {
         k: os.environ[k]
         for k in ("CLAUDE_CONFIG_DIR", "CLAWDMETER_STATE", "CLAWDBRIDGE_NAME")
         if os.environ.get(k)
     }
-    if (
-        on and keep
-    ):  # a custom Claude dir etc. must reach the service and the hooks, not just this shell
+    if keep:  # a custom Claude dir etc. must reach the service and the hooks, not just this shell
         ENV_FILE.write_text(json.dumps(keep, indent=1), encoding="utf-8")
     else:
         ENV_FILE.unlink(missing_ok=True)
     quit_running()
     how = (autostart_windows if WINDOWS else autostart_mac if MAC else autostart_linux)(
-        on, [str(bg), str(script), "serve"]
+        True, [str(bg), str(script), "serve"]
     )
-    if not on:
-        return print(f"Clawdmeter bridge removed: no longer starts at login; {hooks}.")
+    remove = f'"{py}" "{script}" uninstall'
+    if WINDOWS:
+        try:
+            list_in_settings([str(bg), str(script), "uninstall", "--ask"])
+            remove = "Windows Settings, Apps, Installed apps, Clawdmeter bridge"
+        except OSError as e:
+            log("couldn't add the bridge to Installed apps:", e)
     try:
         ips = ", ".join(lan_ips())
     except ImportError:
@@ -1978,7 +2046,215 @@ On the phone, open Clawdmeter and long-press the clock:
   Bluetooth  choose Bluetooth; this computer connects when it sees the phone
 Its icon in the {"menu bar" if MAC else "system tray"} shows that it's running, with Restart and Exit in its menu.
 Restart any open Claude Code sessions so they pick up the hooks.{nat_note()}
-Uninstall: "{py}" "{script}" uninstall""")
+Uninstall: {remove}""")
+
+
+# ---- uninstall ------------------------------------------------------------------------
+
+# Only what the installer and the bridge put there is deleted: the state dir can be shared with upstream's app
+OUR_DIRS = ("bin", "cache", "python", "venv")
+OUR_FILES = ("clawdbridge.py", ENV_FILE.name, "firewall", "__pycache__")
+OUR_STATE = (
+    *("bridge-id", "bridge.log", "events.log", "events.log.1"),
+    *("attention", "attention.*", "clear-*", "update", "update-skipped"),
+)
+
+
+def delete(folder, patterns):
+    """Delete these from `folder`, then `folder` itself if that leaves it empty."""
+    for p in [p for pattern in patterns for p in folder.glob(pattern)]:
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:  # in use: reported as left over
+                pass
+    try:
+        folder.rmdir()
+    except OSError:  # not empty, or not there
+        pass
+
+
+def delete_after_exit(here):
+    """Windows can't delete the Python that runs this: leave that to a cmd that outlives it."""
+    dirs = [rf"{here.name}\{d}" for d in OUR_DIRS]
+    # It stops once they're gone, so that it can't delete a fresh install. rd, unlike rmtree, copes with
+    # read-only files. Relative paths: nothing to quote.
+    gone = " ".join(f"if not exist {d}" for d in dirs)
+    script = (
+        "for /l %i in (1,1,30) do @(ping -n 2 127.0.0.1 >nul"
+        f" & rd /s /q {' '.join(dirs)} & rd {here.name} & {gone} exit)"
+    )
+    subprocess.Popen(
+        f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /c "{script}"',
+        cwd=here.parent,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+def windows_rules(here):
+    """Names of the firewall rules for programs in `here`: Windows adds them when you allow the bridge."""
+    import winreg
+
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, FIREWALL_KEY) as k:
+            for i in range(winreg.QueryInfoKey(k)[1]):
+                name, rule, _ = winreg.EnumValue(k, i)
+                app = re.search(r"\|App=([^|]+)", str(rule))
+                if app and Path(app[1]).is_relative_to(here):
+                    names.append(name)
+    except OSError:
+        pass
+    return names
+
+
+def close_firewall_windows(here):
+    """Remove those rules; Windows asks for permission. Returns what to tell the user."""
+    import ctypes
+
+    names = windows_rules(here)
+    if not names:
+        return ""
+    # PowerShell also ends a '...' string at a curly quote
+    quoted = ",".join(
+        "'" + re.sub("(['\u2018-\u201b])", r"\1\1", n) + "'" for n in names
+    )
+    root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    started = ctypes.windll.shell32.ShellExecuteW(
+        None,
+        "runas",
+        rf"{root}\System32\WindowsPowerShell\v1.0\powershell.exe",
+        f'-NoProfile -Command "Remove-NetFirewallRule -Name {quoted}"',
+        None,
+        0,  # no window
+    )
+    if started > 32:  # it returns once permission is given, not when the rules are gone
+        for _ in range(60):
+            if not windows_rules(here):
+                return "\nIts Windows Firewall rules are gone too."
+            time.sleep(0.5)
+    return (
+        "\nIts Windows Firewall rules are still there, as removing them needs administrator permission."
+        " You can delete them in Windows Defender Firewall, Inbound Rules (pythonw.exe)."
+    )
+
+
+def firewall_undo(notes):
+    """The installer's notes of the rules it added on Linux -> commands that remove them."""
+    cmds = []
+    for line in notes.splitlines():
+        if m := re.fullmatch(r"ufw (\d+/(?:tcp|udp))", line):
+            cmds.append(["ufw", "delete", "allow", m[1]])
+        elif m := re.fullmatch(r"firewalld (port=\d+/tcp|service=mdns)", line):
+            cmds.append(["firewall-cmd", "--permanent", f"--remove-{m[1]}"])
+    if any(c[0] == "firewall-cmd" for c in cmds):
+        cmds.append(["firewall-cmd", "--reload"])
+    return (
+        cmds
+        if os.name == "posix" and os.getuid() == 0
+        else [["sudo", *c] for c in cmds]
+    )
+
+
+def close_firewall_linux(here):
+    """Remove the rules the installer added; sudo asks for the password. Returns what to tell the user."""
+    try:
+        cmds = firewall_undo((here / "firewall").read_text())
+    except OSError:  # it added none
+        return ""
+    if not cmds:
+        return ""
+    failed = cmds
+    if sys.stdin and sys.stdin.isatty():
+        print("Removing the firewall rules that the installer added:", flush=True)
+        failed = []
+        for c in cmds:
+            try:
+                if subprocess.run(c, check=False).returncode:
+                    failed.append(c)
+            except OSError:
+                failed.append(c)
+    if not failed:
+        return "\nIts firewall rules are gone too."
+    return "\nIts firewall rules are still there. To remove them, run:" + "".join(
+        "\n  " + " ".join(c) for c in failed
+    )
+
+
+def remove_bridge():
+    """Undo `install` and delete the bridge. Returns (all done, what to tell the user)."""
+    here = Path(__file__).resolve().parent
+    settings = CLAUDE_DIR / "settings.json"
+    stuck = None
+    try:
+        set_hooks(settings, None)
+    except OSError as e:
+        stuck = e.strerror or e
+    quit_all()
+    (autostart_windows if WINDOWS else autostart_mac if MAC else autostart_linux)(
+        False, []
+    )
+    if stuck:  # without its script, a hook that is still there fails on every prompt
+        return False, (
+            f"The Clawdmeter bridge is stopped and no longer starts at login, but {settings} can't be written"
+            f" ({stuck}).\nTake the clawdbridge.py hooks out of it (or whatever manages it), then uninstall again"
+            " to delete the files."
+        )
+    if WINDOWS:
+        forget_in_registry(here)
+    firewall = ""
+    if WINDOWS:
+        firewall = close_firewall_windows(here)
+    elif not MAC:
+        firewall = close_firewall_linux(here)
+    installed = here.name == "clawdbridge"  # the installer's folder, not a git checkout
+    if installed:
+        delete(here, OUR_FILES if WINDOWS else OUR_FILES + OUR_DIRS)
+    else:
+        ENV_FILE.unlink(missing_ok=True)
+    delete(STATE_DIR, OUR_STATE)
+    text = f"Clawdmeter bridge removed. Its hooks are out of {settings}.{firewall}"
+    backup = settings.with_name(settings.name + ".bak-clawdbridge")
+    if backup.exists():
+        text += f"\nThe backup from before the install is still there: {backup}"
+    for folder in (here, STATE_DIR) if installed else (STATE_DIR,):
+        left = [p.name for p in folder.glob("*")]
+        if WINDOWS and folder == here:
+            left = [x for x in left if x not in OUR_DIRS]
+        if left:
+            text += f"\nNot deleted in {folder}: {', '.join(sorted(left))}"
+    if not installed:
+        text += f"\nThe bridge's own files are still in {here}."
+    return True, text + "\nRestart any open Claude Code sessions."
+
+
+def uninstall(ask=False):
+    """`ask`: with dialogs, for Windows' Installed apps (pythonw has no console)."""
+    if ask and not ask_dialog(
+        "Remove the Clawdmeter bridge from this computer?\n\n"
+        "This also takes its hooks out of Claude Code's settings and deletes its logs. If Windows then asks"
+        " for permission, that is to remove its firewall rules.",
+        "Remove",
+    ):
+        return
+    try:
+        done, text = remove_bridge()
+    except (Exception, SystemExit) as e:
+        if ask:
+            ask_dialog(f"The bridge couldn't be removed: {e}", None)
+        raise
+    print(text)
+    if ask:
+        ask_dialog(text, None)
+    here = Path(__file__).resolve().parent
+    if done and WINDOWS and here.name == "clawdbridge":
+        delete_after_exit(here)
+    sys.exit(not done)
 
 
 # ---- checks ---------------------------------------------------------------------------
@@ -2302,6 +2578,24 @@ def selftest():
             "PostToolUse": [{"matcher": "Edit", "hooks": [other]}],
             "Stop": [{"hooks": [other]}],
         }, after
+    with tempfile.TemporaryDirectory() as d:  # uninstall deletes only our files
+        mine, shared = Path(d) / "clawdbridge", Path(d) / "state"
+        (mine / "venv/lib").mkdir(parents=True)
+        (mine / "clawdbridge.py").touch()
+        (shared / "update").mkdir(parents=True)
+        for name in ("bridge.log", "clear-s1", "config.toml"):
+            (shared / name).touch()
+        delete(mine, OUR_FILES + OUR_DIRS)
+        delete(shared, OUR_STATE)
+        assert not mine.exists()
+        assert [p.name for p in shared.iterdir()] == ["config.toml"]
+        delete(mine, OUR_FILES)  # already gone: fine
+    undo = firewall_undo("ufw 8787/tcp\nfirewalld service=mdns\nufw x; reboot\n")
+    assert [c[c[0] == "sudo" :] for c in undo] == [
+        ["ufw", "delete", "allow", "8787/tcp"],
+        ["firewall-cmd", "--permanent", "--remove-service=mdns"],
+        ["firewall-cmd", "--reload"],
+    ]
     if not WINDOWS:  # crontab: ours added once, replaced, removed; the user's lines kept; unreadable = untouched
         with tempfile.TemporaryDirectory() as d:
             (
@@ -2373,8 +2667,10 @@ if __name__ == "__main__":
         hook(rest)
     elif cmd == "selftest":
         selftest()
-    elif cmd in ("install", "uninstall"):
-        install(cmd == "install")
+    elif cmd == "install":
+        install()
+    elif cmd == "uninstall":
+        uninstall(ask=WINDOWS and "--ask" in rest)
     elif cmd == "serve" or cmd.startswith("--"):
         args = sys.argv[1:]
         serve(
