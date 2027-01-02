@@ -885,22 +885,26 @@ def http_get(url):
 
 
 class Updater:
-    """Like the phone app: checks at start and daily, asks once per version, installs only on a yes."""
+    """Checks at start and daily, and says so in a system notification. Installs only on a yes. An answer is "yes",
+    "skip" (never mention this version again) or None (not now: remind me tomorrow)."""
 
     def __init__(self):
         self.release = None  # a newer one: {version, notes, page, url, digest}
-        self.ask = (
-            None  # set by the tray: ask(text, yes) -> True, False, or None (no answer)
-        )
-        self.asking = threading.Lock()
-        self.skip_file = STATE_DIR / "update-skipped"  # the version "Not now" was for
+        # Set by the tray. They raise if this system can't show notifications; then we show a window of our own.
+        self.notify = None  # notify(rel) -> answer. None without a click: that opens offer() by itself
+        self.say = None  # say(text)
+        self.ask = self.dialog  # ask(rel) -> answer, for someone who is at the menu
+        self.asking, self.installing = threading.Lock(), threading.Lock()
+        self.skip_file = STATE_DIR / "update-skipped"  # holds the version to skip
+        self.quiet_file = STATE_DIR / "update-quiet"  # there: no notifications
+        self.dev = not SEMVER.match(VERSION)
 
     def start(self):
-        if SEMVER.match(VERSION):  # not a dev build
+        if not self.dev:  # a dev build only checks when asked to
             threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
-        check_at = ask_at = 0
+        check_at = self.ask_at = 0
         while True:
             time.sleep(10)  # first, let the network and the tray come up
             now = time.time()
@@ -911,63 +915,155 @@ class Updater:
                 except Exception as e:
                     check_at = now + HOUR
                     log("update check failed:", type(e).__name__, e)
-            if self.release and self.ask and now >= ask_at and not self.skipped():
-                ask_at = now + DAY  # no answer: ask again tomorrow
-                try:
-                    self.offer()
-                except Exception as e:
-                    ask_at = now + HOUR
-                    log("couldn't ask about the update:", type(e).__name__, e)
+            if now >= self.ask_at and self.wanted():
+                self.ask_at = now + DAY  # no answer: remind tomorrow
+                self.start_thread(self.announce)  # an answer can take days
+
+    def wanted(self):
+        """There is something to notify about, a way to do it, and the user hasn't said no."""
+        return bool(
+            self.release and self.notify and not self.skipped() and not self.quiet()
+        )
+
+    def start_thread(self, f):
+        threading.Thread(target=f, daemon=True).start()
 
     def check(self):
+        """The newer release, or None. For a dev build, which can't be compared: the latest one."""
         r = json.loads(http_get(RELEASE_FEED))
         version = r["tag_name"].removeprefix("v")
-        if not is_newer(version, VERSION):
+        if not self.dev and not is_newer(version, VERSION):
             self.release = None
-            return
+            return None
         asset = next(a for a in r["assets"] if a["name"] == INSTALLER)
-        if not self.release or self.release["version"] != version:
-            log(f"version {version} is available: {r['html_url']}")
-        self.release = {
+        rel = {
             "version": version,
             "notes": plain_notes(r.get("body")),
             "page": r["html_url"],
             "url": asset["browser_download_url"],
             "digest": asset.get("digest") or "",
         }
+        if not self.dev:
+            if not self.release or self.release["version"] != version:
+                log(f"version {version} is available: {rel['page']}")
+            self.release = rel
+        return rel
+
+    # ---- the user's choices, kept in files ----
 
     def skipped(self):
         try:
             return self.skip_file.read_text().strip() == self.release["version"]
-        except OSError:
+        except (OSError, TypeError):  # no file, no release
             return False
 
-    def offer(self):
-        """Show the notes and ask. Blocks until answered."""
-        rel = self.release  # a yes is to this version, not to one found meanwhile
-        if not rel or not self.ask or not self.asking.acquire(blocking=False):
-            return
-        try:
-            answer = self.ask(
-                f"Version {rel['version']} is available. This computer has {VERSION}.\n\n"
-                f"{rel['notes']}\n\nUpdate the bridge now?",
-                "Update",
+    def skip(self, rel, on=True):
+        if on:
+            self.skip_file.write_text(rel["version"])
+        else:
+            self.skip_file.unlink(missing_ok=True)
+
+    def toggle_skip(self):
+        if self.release:
+            self.skip(self.release, not self.skipped())
+
+    def quiet(self):
+        return self.quiet_file.exists()
+
+    def toggle_quiet(self):
+        if self.quiet():
+            self.quiet_file.unlink(missing_ok=True)
+        else:
+            self.quiet_file.touch()
+
+    def menu_state(self):
+        """What the tray's menu shows: (newer version or None, it is skipped, notifications are off)."""
+        rel = self.release
+        return rel and rel["version"], self.skipped(), self.quiet()
+
+    # ---- telling and asking ----
+
+    def question(self, rel):
+        if self.dev:
+            return (
+                f"This is a development build, which doesn't update itself. The latest release is {rel['version']};"
+                f" it may be older than this build.\n\n{rel['notes']}\n\nReplace this build with it?"
             )
-            if answer is False:
-                self.skip_file.write_text(rel["version"])
-            if not answer:
-                return
+        return (
+            f"Version {rel['version']} is available. This computer has {VERSION}.\n\n"
+            f"{rel['notes']}\n\nUpdate the bridge now?"
+        )
+
+    def dialog(self, rel):
+        """Our own window. One at a time."""
+        if not self.asking.acquire(blocking=False):
+            return None
+        try:
+            return ask_dialog(
+                self.question(rel), "Update", None if self.dev else "Skip this version"
+            )
+        finally:
+            self.asking.release()
+
+    def put(self, ask, rel):
+        """Ask, and do what the answer says."""
+        try:
+            try:
+                answer = ask(rel)
+            except Exception as e:
+                if ask == self.dialog:
+                    raise
+                log("no system notification:", type(e).__name__, e)
+                answer = self.dialog(rel)
+        except Exception as e:  # no display either
+            self.ask_at = time.time() + HOUR
+            log("couldn't ask about the update:", type(e).__name__, e)
+            return
+        if answer == "skip":
+            self.skip(rel)
+        elif answer == "yes" and self.installing.acquire(blocking=False):
             try:
                 self.install(rel)
             except Exception as e:
                 log("update failed:", type(e).__name__, e)
-                self.ask(
-                    f"The update to {rel['version']} failed: {e}\n\n"
-                    f"You can install it yourself from {rel['page']}",
-                    None,
+                self.tell(
+                    f"The update to {rel['version']} failed. You can install it yourself from {rel['page']}\n\n{e}"
                 )
-        finally:
-            self.asking.release()
+            finally:
+                self.installing.release()
+
+    def announce(self):
+        """By itself: a notification."""
+        if self.wanted():
+            self.put(self.notify, self.release)
+
+    def offer(self):
+        """From the menu, or a click on the notification."""
+        if self.release:
+            self.put(self.ask, self.release)
+
+    def look(self):
+        """From the menu: check now, and always say what came of it."""
+        try:
+            rel = self.check()
+        except Exception as e:
+            log("update check failed:", type(e).__name__, e)
+            self.tell(f"Couldn't check for updates: {e}")
+            return
+        if rel:
+            self.put(self.ask, rel)
+        else:
+            self.tell(f"No update: {VERSION} is the latest version.")
+
+    def tell(self, text):
+        try:
+            (self.say or (lambda t: ask_dialog(t, None)))(text)
+        except Exception as e:
+            log("no system notification:", type(e).__name__, e)
+            try:
+                ask_dialog(text, None)
+            except Exception:  # no display either; whatever it's about is in the log
+                pass
 
     def install(self, rel):
         """Run the release's own installer. It replaces this process with the new version."""
@@ -1022,19 +1118,24 @@ class Updater:
             raise RuntimeError(f"the installer stopped (see {out})")
 
 
-def ask_dialog(text, yes):
-    """A dialog on Windows or macOS. No default button, or the safe one: it can pop up while you type."""
+def ask_dialog(text, yes, skip=None):
+    """A window of our own: "yes", "skip" or None. No default button, or the safe one: it can pop up while you type."""
     title = "Clawdmeter bridge"
     if WINDOWS:
         import ctypes
 
-        # MB_YESNO | MB_DEFBUTTON2 or MB_OK, with MB_ICONINFORMATION | MB_TOPMOST
-        kind = (0x4 | 0x100 if yes else 0) | 0x40 | 0x40000
-        return ctypes.windll.user32.MessageBoxW(None, text, title, kind) == 6  # IDYES
+        # a message box has fixed buttons: MB_YESNOCANCEL | MB_DEFBUTTON3, MB_YESNO | MB_DEFBUTTON2, or MB_OK;
+        # with MB_ICONINFORMATION | MB_TOPMOST
+        kind = (0x3 | 0x200 if skip else 0x4 | 0x100 if yes else 0) | 0x40 | 0x40000
+        if skip:
+            text += f"\n\nYes: {yes.lower()}\nNo: {skip.lower()}\nCancel: not now"
+        pressed = ctypes.windll.user32.MessageBoxW(None, text, title, kind)
+        return {6: "yes", 7: "skip" if skip else None}.get(pressed)  # IDYES, IDNO
+    if not MAC:
+        return ask_window(text, yes, skip)
+    labels = ", ".join(f'"{b}"' for b in (skip, "Not now", yes) if b)
     buttons = (
-        f'buttons {{"Not now", "{yes}"}} cancel button "Not now"'
-        if yes
-        else 'buttons {"OK"}'
+        f'buttons {{{labels}}} cancel button "Not now"' if yes else 'buttons {"OK"}'
     )
     r = subprocess.run(
         [
@@ -1048,7 +1149,65 @@ def ask_dialog(text, yes):
     )
     if r.returncode and "-128" not in r.stderr:  # -128: the cancel button
         raise RuntimeError(r.stderr.strip())
-    return r.returncode == 0
+    pressed = r.stdout.strip().removeprefix("button returned:")
+    return {yes: "yes", skip: "skip"}.get(pressed) if yes else None
+
+
+def ask_window(text, yes, skip):
+    """Linux has no dialog that is always there: draw one with Tk, in a process of its own."""
+    env = dict(os.environ)
+    if not env.get("DISPLAY") and shutil.which("systemctl"):
+        # a user service started before the desktop did: systemd has been told the display since
+        r = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        for line in r.stdout.splitlines():
+            k, _, v = line.partition("=")
+            if k in ("DISPLAY", "XAUTHORITY"):
+                env[k] = v
+    if not env.get("DISPLAY"):
+        raise RuntimeError("no display")
+    r = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "window"],
+        input=json.dumps([text, yes, skip]),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode:
+        raise RuntimeError((r.stderr.strip().splitlines() or ["no window"])[-1])
+    return r.stdout.strip() or None
+
+
+def window(text, yes, skip):
+    """The process behind ask_window(): prints the answer."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.title("Clawdmeter bridge")
+    root.attributes("-topmost", True)
+    tk.Label(root, text=text, justify="left", wraplength=480, padx=16, pady=16).pack()
+    row = tk.Frame(root, padx=16, pady=12)
+    row.pack(anchor="e")
+
+    def press(answer):
+        print(answer)
+        root.destroy()
+
+    for label, answer in (
+        (skip, "skip"),
+        ("Not now" if yes else "OK", ""),
+        (yes, "yes"),
+    ):
+        if label:
+            tk.Button(row, text=label, command=lambda a=answer: press(a)).pack(
+                side="left", padx=4
+            )
+    root.mainloop()
 
 
 # ---- tray icon: shown while the bridge runs, with Restart and Exit -------------------------
@@ -1114,6 +1273,8 @@ def leave_soon(restart=False):
 
 def tray_pystray(engine, title, updater):
     """Windows' notification area and the macOS menu bar. Blocks; needs the main thread."""
+    import ctypes
+
     import pystray
     from PIL import Image
 
@@ -1131,14 +1292,14 @@ def tray_pystray(engine, title, updater):
         side, data = clawd_rgba(ok, 8)
         return Image.frombytes("RGBA", (side, side), data)
 
-    shown = [True, None]
+    shown = [True, updater.menu_state()]
 
     def newer():
-        return updater.release and updater.release["version"]
+        return updater.menu_state()[0]
 
     def show(ok, text):
-        if newer() != shown[1]:
-            shown[1] = newer()
+        if updater.menu_state() != shown[1]:
+            shown[1] = updater.menu_state()
             icon.update_menu()
         if ok != shown[0]:
             icon.icon = image(ok)
@@ -1159,16 +1320,79 @@ def tray_pystray(engine, title, updater):
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
             lambda _i: f"Update to {newer()}...",
-            lambda: threading.Thread(target=updater.offer, daemon=True).start(),
+            lambda: updater.start_thread(updater.offer),
             visible=lambda _i: bool(newer()),
         ),
+        pystray.MenuItem(
+            lambda _i: f"Skip {newer()}",
+            lambda: updater.toggle_skip(),
+            checked=lambda _i: updater.skipped(),
+            visible=lambda _i: bool(newer()),
+        ),
+        pystray.MenuItem(
+            "Check for updates", lambda: updater.start_thread(updater.look)
+        ),
+        pystray.MenuItem(
+            "Update notifications",
+            lambda: updater.toggle_quiet(),
+            checked=lambda _i: not updater.quiet(),
+        ),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem("Restart", lambda: leave(restart=True)),
         pystray.MenuItem("Exit", lambda: leave()),
     )
-    icon = pystray.Icon("clawdbridge", image(True), title, menu)
+
+    class Icon(pystray.Icon):
+        asks = False  # the notification on screen is about an update
+
+        def _on_notify(self, wparam, lparam):  # Windows only
+            if lparam == 0x405 and self.asks:  # NIN_BALLOONUSERCLICK
+                updater.start_thread(updater.offer)
+            return super()._on_notify(wparam, lparam)
+
+    icon = Icon("clawdbridge", image(True), title, menu)
+
+    def say(text, asks=False):
+        if WINDOWS:  # shown as a toast; 255 characters fit
+            from pystray._util import win32
+
+            icon.asks = asks
+            data = win32.NOTIFYICONDATAW(
+                cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW),
+                hWnd=icon._hwnd,
+                hID=id(icon),
+                uFlags=win32.NIF_INFO,
+                szInfo=text[:255],
+                szInfoTitle="Clawdmeter bridge",
+            )
+            # icon.notify() does the same, but doesn't tell when Windows refuses
+            if not win32.Shell_NotifyIcon(win32.NIM_MODIFY, data):
+                raise RuntimeError("Windows didn't take it")
+            return
+        subprocess.run(  # a click on it can't come back to us
+            [
+                *("osascript", "-e", "on run argv", "-e"),
+                "display notification (item 1 of argv) with title (item 2 of argv)",
+                *("-e", "end run", text, "Clawdmeter bridge"),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    def notify(rel):
+        how = (
+            "Click here to see what's new, update or skip it."
+            if WINDOWS
+            else "To update or skip it, click Clawd in the menu bar."
+        )
+        say(
+            f"Version {rel['version']} is available. This computer has {VERSION}.\n{how}",
+            asks=True,
+        )
+
     if WINDOWS:
         before_exit.append(lambda: setattr(icon, "visible", False))
-    updater.ask = ask_dialog
+    updater.notify, updater.say = notify, say
     icon.run(refresh)
 
 
@@ -1190,7 +1414,8 @@ def tray_linux(engine, title, updater):
 
     watcher = "org.kde.StatusNotifierWatcher"
     notes = "org.freedesktop.Notifications"
-    status = [True, "Starting...", None]  # usage is current, text, newer version
+    # usage is current, text, Updater.menu_state()
+    status = [True, "Starting...", updater.menu_state()]
 
     def prop():
         return dbus_property(access=PropertyAccess.READ)
@@ -1252,6 +1477,15 @@ def tray_linux(engine, title, updater):
             pass
 
     def items():
+        version, skipped, quiet = status[2]
+
+        def tick(label, on):
+            return {
+                "label": Variant("s", label),
+                "toggle-type": Variant("s", "checkmark"),
+                "toggle-state": Variant("i", int(on)),
+            }
+
         return {
             0: {"children-display": Variant("s", "submenu")},
             1: {"label": Variant("s", title), "enabled": Variant("b", False)},
@@ -1262,25 +1496,34 @@ def tray_linux(engine, title, updater):
             },
             3: {"type": Variant("s", "separator")},
             **(
-                {6: {"label": Variant("s", f"Update to {status[2]}...")}}
-                if status[2]
+                {
+                    6: {"label": Variant("s", f"Update to {version}...")},
+                    7: tick(f"Skip {version}", skipped),
+                }
+                if version
                 else {}
             ),
+            8: {"label": Variant("s", "Check for updates")},
+            9: tick("Update notifications", not quiet),
+            10: {"type": Variant("s", "separator")},
             4: {"label": Variant("s", "Restart")},
             5: {"label": Variant("s", "Exit")},
         }
 
-    def clicked(item, event):
-        if event == "clicked" and item in (4, 5):
+    def clicked(menu, item, event):
+        if event != "clicked":
+            return
+        if item in (4, 5):
             leave_soon(restart=item == 4)
-        elif event == "clicked" and item == 6:
-            threading.Thread(target=offer, daemon=True).start()
-
-    def offer():
-        try:
-            updater.offer()
-        except Exception as e:  # no notification service
-            log("couldn't ask about the update:", type(e).__name__, e)
+        elif item == 6:
+            updater.start_thread(updater.offer)
+        elif item == 8:
+            updater.start_thread(updater.look)
+        elif item in (7, 9):
+            updater.toggle_skip() if item == 7 else updater.toggle_quiet()
+            status[2] = updater.menu_state()
+            menu.revision += 1
+            menu.LayoutUpdated()
 
     class Menu(ServiceInterface):
         revision = 1
@@ -1321,12 +1564,12 @@ def tray_linux(engine, title, updater):
 
         @dbus_method()
         def Event(self, item: "i", event: "s", data: "v", when: "u"):  # noqa: F821
-            clicked(item, event)
+            clicked(self, item, event)
 
         @dbus_method()
         def EventGroup(self, events: "a(isvu)") -> "ai":  # noqa: F821
             for item, event, _data, _when in events:
-                clicked(item, event)
+                clicked(self, item, event)
             return []
 
         @dbus_method()
@@ -1359,22 +1602,25 @@ def tray_linux(engine, title, updater):
 
         # questions are notifications with buttons: unlike a dialog, they need no display
         answers, loop = {}, asyncio.get_running_loop()
+        last = [0]  # the question on screen: a new one takes its place
 
         def on_signal(m):
             if m.message_type != MessageType.SIGNAL or m.interface != notes:
                 return
             if m.member == "ActionInvoked" and m.body[0] in answers:
-                answers.pop(m.body[0]).set_result(m.body[1] == "yes")
+                answers.pop(m.body[0]).set_result(
+                    m.body[1] if m.body[1] in ("yes", "skip") else None
+                )
             elif m.member == "NotificationClosed" and m.body[0] in answers:
                 answers.pop(m.body[0]).set_result(None)  # no answer
 
-        async def notify(text, yes):
+        async def notify(text, buttons=()):
             path = "/org/freedesktop/Notifications"
             r = await call(notes, path, "GetCapabilities")
             if r.message_type != MessageType.METHOD_RETURN:
                 raise RuntimeError(r.body[0] if r.body else r.error_name)
-            if "actions" not in r.body[0]:
-                yes = None
+            if buttons and "actions" not in r.body[0]:
+                raise RuntimeError("notifications have no buttons here")
             if "body-markup" in r.body[0]:
                 text = html.escape(text, quote=False)
             r = await call(
@@ -1382,17 +1628,29 @@ def tray_linux(engine, title, updater):
                 path,
                 "Notify",
                 "susssasa{sv}i",
-                *("Clawdmeter bridge", 0, "", "Clawdmeter bridge", text),
-                ["yes", yes, "no", "Not now"] if yes else [],
+                "Clawdmeter bridge",
+                last[0] if buttons else 0,
+                *("", "Clawdmeter bridge", text),
+                list(buttons),
                 {},
-                0 if yes else -1,  # a question stays until it's answered
+                0 if buttons else -1,  # a question stays until it's answered
             )
             if r.message_type != MessageType.METHOD_RETURN:
                 raise RuntimeError(r.body[0] if r.body else r.error_name)
-            if not yes:
+            if not buttons:
                 return None
-            answers[r.body[0]] = loop.create_future()
-            return await answers[r.body[0]]
+            if last[0] in answers:  # replaced
+                answers.pop(last[0]).set_result(None)
+            last[0] = r.body[0]
+            answers[last[0]] = answer = loop.create_future()
+            return await answer
+
+        def question(rel):
+            skip = [] if updater.dev else ["skip", "Skip this version"]
+            return run(notify(updater.question(rel), ["yes", "Update", *skip]))
+
+        def run(coro):  # from the updater's threads
+            return asyncio.run_coroutine_threadsafe(coro, loop).result()
 
         try:
             bus.export("/StatusNotifierItem", item)
@@ -1406,12 +1664,10 @@ def tray_linux(engine, title, updater):
                 "s",
                 f"type='signal',interface='{notes}'",
             )
-            updater.ask = lambda *a: asyncio.run_coroutine_threadsafe(
-                notify(*a), loop
-            ).result()
+            updater.notify = updater.ask = question
+            updater.say = lambda text: run(notify(text))
             while bus.connected:
-                rel = updater.release
-                new = [*tray_status(engine.payload()), rel and rel["version"]]
+                new = [*tray_status(engine.payload()), updater.menu_state()]
                 if new != status:
                     status[:] = new
                     menu.revision += 1
@@ -1442,9 +1698,10 @@ def tray_linux(engine, title, updater):
                 host = owner
                 await asyncio.sleep(TRAY_REFRESH)
         finally:
-            updater.ask = None
+            updater.notify = updater.say = None
+            updater.ask = updater.dialog
             for a in answers.values():
-                a.cancel()
+                a.set_result(None)
             bus.disconnect()
 
     async def main():
@@ -1474,6 +1731,7 @@ def tray(engine, port, updater):
         log(f"{e.name or e} not installed: no tray icon")
     except Exception as e:  # the bridge works without it
         log("tray icon:", type(e).__name__, e)
+    updater.notify = updater.dialog  # no icon to notify from: our own window
 
 
 def quit_running(port=PORT):
@@ -2080,6 +2338,7 @@ OUR_FILES = ("clawdbridge.py", ENV_FILE.name, "firewall", "__pycache__")
 OUR_STATE = (
     *("bridge-id", "bridge.log", "events.log", "events.log.1"),
     *("attention", "attention.*", "clear-*", "update", "update-skipped"),
+    "update-quiet",
 )
 
 
@@ -2668,6 +2927,58 @@ def selftest():
     assert plain_notes(md) == "What's new\n- Tray icon\n- b"
     assert plain_notes("- a\n" * 999, 20).endswith("- a\n...") and plain_notes(None)
 
+    # updates: when it notifies, and what the answers do
+    global VERSION, ask_dialog, http_get
+    real = STATE_DIR, VERSION, ask_dialog, http_get
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            STATE_DIR, VERSION = Path(d), "1.0.0"
+            feed = {
+                "tag_name": "v1.1.0",
+                "html_url": "https://x",
+                "body": "- new",
+                "assets": [{"name": INSTALLER, "browser_download_url": "https://x/i"}],
+            }
+            http_get = lambda _url: json.dumps(feed).encode()
+            said, asked, installed = [], [], []
+            up = Updater()
+            up.install, up.say = installed.append, said.append
+            assert up.menu_state() == (None, False, False) and not up.wanted()
+            rel = up.check()
+            assert not up.wanted()  # nothing to notify with yet
+            up.notify = lambda r: asked.append(r["version"])
+            up.announce()  # no answer: still wanted
+            assert asked == ["1.1.0"] and up.wanted() and not installed
+            up.toggle_quiet()
+            up.announce()
+            assert len(asked) == 1 and up.menu_state() == ("1.1.0", False, True)
+            up.toggle_quiet()
+            up.notify = lambda _r: "skip"
+            up.announce()
+            assert up.skipped() and not up.wanted() and not installed
+            up.toggle_skip()
+            assert up.wanted()
+            up.toggle_skip()
+            feed["tag_name"] = "v1.2.0"  # a skip is for one version
+            rel = up.check()
+            assert up.wanted()
+
+            def broken(_rel):
+                raise RuntimeError("selftest: no notification service")
+
+            up.notify = broken  # our own window instead
+            ask_dialog = lambda text, yes, skip=None: asked.append(text) or "yes"
+            up.announce()
+            assert "1.2.0" in asked[-1] and installed == [rel]
+            feed["tag_name"] = "v1.0.0"
+            up.look()
+            assert "latest" in said[-1] and up.release is None
+            VERSION = "dev"  # only when asked, and never kept as an update
+            dev = Updater()
+            assert dev.check()["version"] == "1.0.0" and dev.release is None
+        finally:
+            STATE_DIR, VERSION, ask_dialog, http_get = real
+
     # tray icon: what it says, and its pixels
     assert tray_status({"ok": False}) == (True, "Checking usage...")
     assert tray_status({"ok": False, "err": "x"}) == (False, "No usage yet: x")
@@ -2702,6 +3013,8 @@ if __name__ == "__main__":
         hook(rest)
     elif cmd == "selftest":
         selftest()
+    elif cmd == "window":
+        window(*json.load(sys.stdin))
     elif cmd == "install":
         install()
     elif cmd == "uninstall":

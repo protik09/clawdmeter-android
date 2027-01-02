@@ -734,12 +734,14 @@ function tick() {
 }
 
 // ---- screensaver face ----------------------------------------------------------------------
+// Clawd's eyes in his colour on the background, not the firmware's dark eyes on a screen full of it: black pixels are
+// off on an OLED. Lit eyes could burn in, so they also move: at the first blink of every minute.
+let eyeX = 0, eyeY = 0, eyesMoved = 0;
 const fcv = $('#fcv'), fctx = fcv.getContext('2d');
 let faceUp = false, blinkUntil = 0, blink2At = 0, glance = 0, glanceTo = 0, glanceFrom = 0, glanceAt = 0, nextFaceAct = 0;
 function setFace(up) {
   faceUp = up; $('#face').classList.toggle('up', up);
   kick(); statusTick();
-  if (AND) AND.setBg(getComputedStyle(document.documentElement).getPropertyValue(up ? '--clawd' : '--bg').trim());
 }
 function faceRise() {
   if (faceUp) return;
@@ -788,13 +790,15 @@ function drawFace(t) {
   const pn = performance.now();
   if (blink2At && pn > blink2At) { blinkUntil = pn + 180; blink2At = 0; }
   const e = Math.min(1, (pn - glanceAt) / 280); glance = glanceFrom + (glanceTo - glanceFrom) * (1 - Math.pow(1 - e, 3));
-  const cx = W / 2, top = (H - 480 * f) / 2 + 150 * f, closed = pn < blinkUntil, u = 12 * f;
-  const key = [W, H, closed, glance.toFixed(3)].join();
+  const closed = pn < blinkUntil, u = 12 * f;
+  if (closed && pn - eyesMoved > 60000) { eyesMoved = pn; eyeX = rnd(-70, 70); eyeY = rnd(-120, 120); }
+  const cx = W / 2 + eyeX * f, top = (H - 480 * f) / 2 + (150 + eyeY) * f;
+  const key = [W, H, closed, glance.toFixed(3), eyeX, eyeY].join();
   if (key === faceKey) return;
   faceKey = key;
   const cs = getComputedStyle(document.documentElement);
-  fctx.fillStyle = cs.getPropertyValue('--clawd'); fctx.fillRect(0, 0, W, H);
-  fctx.fillStyle = cs.getPropertyValue('--eye');
+  fctx.fillStyle = cs.getPropertyValue('--bg'); fctx.fillRect(0, 0, W, H);
+  fctx.fillStyle = cs.getPropertyValue('--clawd');
   for (const side of [-1, 1]) {
     const far = (glance < 0 && side > 0) || (glance > 0 && side < 0);
     const ex = cx + side * 80 * f + glance * (far ? 30 : 20) * f;

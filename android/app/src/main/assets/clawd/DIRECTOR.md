@@ -18,6 +18,7 @@ Names are manifest keys. Only one Clawd is ever on screen; he enters and leaves 
 - **Never chosen by the director:** `crab_walking`, `trumpet`, `basketball` (listed in the Normal performer group, but shows start at Active).
 
 ## The face (procedural, no sprite)
+**This app differs:** the eyes are in the Clawd colour on the background colour (black), to save power on OLED screens, and move to a new spot once a minute against burn-in. The firmware's look:
 Full-screen flat rectangle in the Clawd colour (#D97757) with a flat top edge, and two solid eye rectangles in the eye colour (#141413).
 Geometry is designed for a 480 px square (scale by min(W,H)/480): eyes 44x120 px, centres ±80 px from the middle, eye top at y 150; arm nubs 48x56 at y 240, shown only while it moves.
 **Blink:** each eye is replaced by a squint chevron: left `>`, right `<`. Each is 9 blocks of 2u x u (u = 12 px) stepping x by 0,1,2,3,4,3,2,1,0 u down 9 rows, starting at y+20. Closed 180 ms; a double blink is open 140 ms, then closed 180 ms again.

@@ -19,7 +19,9 @@ Download the latest files from the [Releases page](https://github.com/protik09/c
 While the bridge runs, a small Clawd sits in the system tray (Windows, Linux) or the menu bar (macOS). It turns grey
 when the bridge runs but has no current usage; its tooltip (on Linux also its menu) says why. Its menu has:
 
-- **Update to ...:** only when there's a newer version; see [*Updates*](#updates).
+- **Update to ...** and **Skip ...:** only when there's a newer version; see [*Updates*](#updates).
+- **Check for updates:** checks now, and says what it found.
+- **Update notifications:** untick it to get none. The bridge still checks, and the menu still shows a new version.
 - **Restart:** starts the bridge afresh.
 - **Exit:** stops the bridge, and its icon, until you next sign in. To start it sooner, run the installer again.
 
@@ -39,12 +41,6 @@ The installer turns this on, in the place each system's own tools manage:
 | Linux without systemd | `crontab -e`, or the desktop's startup applications | see *Platform notes* below |
 
 ### Updates
-
-**The bridge** checks the Releases page when it starts and once a day. When there's a new version it shows the release
-notes and asks: a dialog on Windows and macOS, a notification with buttons on Linux. Nothing is installed until you
-choose *Update* (*Yes* on Windows), which downloads and runs that release's installer. After *Not now* (*No*) it
-doesn't ask about that version again, but the icon's menu keeps *Update to ...*. Without a desktop it only writes the
-new version to its log. Bridges up to 0.6.1 don't check: run the new installer once.
 
 **The app** checks the Releases page when it starts and once a day. When there's a new version it shows the release
 notes and asks; nothing is installed until you tap *Update*, every time.
@@ -102,7 +98,7 @@ notes and asks; nothing is installed until you tap *Update*, every time.
   answers the phone only when something changes, or every 10 seconds, so the phone's Wi-Fi can sleep; older ones are
   asked every second. In the background or with the screen off, the app stops polling, drawing, and looking for
   computers. The display uses the most: tap the clock to dim it.
-- **Burn-in:** the layout shifts a few pixels every minute.
+- **Burn-in:** the layout shifts a few pixels every minute, and so do the screensaver's eyes, by more.
 
 ## Troubleshooting
 
