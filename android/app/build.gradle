@@ -17,6 +17,9 @@ android {
         def feed = findProperty('updateFeed') ?: 'https://api.github.com/repos/protik09/clawdmeter-android/releases/latest'
         buildConfigField 'String', 'UPDATE_FEED', "\"${feed}\""
     }
+    // Releases are this build type too. Android runs a debuggable app's code without its full optimizations, so only
+    // local builds are debuggable.
+    buildTypes { debug { debuggable = defaultConfig.versionName == 'dev' } }
     // One permanent key for every release. Android installs an update only when it's signed with the installed
     // app's key, and a fresh CI runner would otherwise sign with a new throwaway debug key each time.
     // Release CI sets these from repo secrets. Local builds use the same key from ~/.clawdmeter-signing (so a dev

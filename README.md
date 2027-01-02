@@ -97,8 +97,11 @@ notes and asks; nothing is installed until you tap *Update*, every time.
   and keeps them up after a reboot, without unlocking. It's off by default: anyone who picks up the phone can then
   see the meters and open the settings. Up to 0.5.0 the app always showed over the lock screen; after updating,
   turn the switch on to keep that.
-- **Power:** the screen redraws only when something changes and runs at 60 Hz. When idle, the app uses about 2–4%
-  of a CPU core.
+- **Power:** the screen redraws only when something changes and runs at 60 Hz. At rest, the app uses about 1–2% of a
+  CPU core (about 4% with an older bridge), and about 14% while Claude works and the spinner turns. A current bridge
+  answers the phone only when something changes, or every 10 seconds, so the phone's Wi-Fi can sleep; older ones are
+  asked every second. In the background or with the screen off, the app stops polling, drawing, and looking for
+  computers. The display uses the most: tap the clock to dim it.
 - **Burn-in:** the layout shifts a few pixels every minute.
 
 ## Troubleshooting

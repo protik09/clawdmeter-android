@@ -40,6 +40,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import zlib
 from collections import deque
 from pathlib import Path
 
@@ -652,6 +654,18 @@ class Engine:
     def dismiss(self):
         with lock:
             self.alert = None
+
+
+def wait_state(engine, have="", wait=0):
+    """The payload plus `lp`, its fingerprint. A phone that sends back the fingerprint it `have`s gets its answer when
+    something changes, or after `wait` seconds: its Wi-Fi sleeps meanwhile, where asking every second keeps it up."""
+    until = time.monotonic() + min(wait, 25)
+    while True:
+        p = engine.payload()
+        p["lp"] = f"{zlib.crc32(json.dumps(p).encode()):08x}"
+        if p["lp"] != have or time.monotonic() >= until:
+            return p
+        time.sleep(0.5)
 
 
 # ---- links: Bluetooth (bleak) and network announcement (zeroconf) ------------------------
@@ -1524,9 +1538,18 @@ def serve(port, ble=True, icon=True):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path.split("?")[0] == "/state":
+            path, _, query = self.path.partition("?")
+            if path == "/state":
                 engine.http_seen = time.time()
-                return self.json(engine.payload())
+                q = dict(urllib.parse.parse_qsl(query))
+                try:
+                    wait = int(q.get("wait", 0))
+                except ValueError:
+                    wait = 0
+                try:
+                    return self.json(wait_state(engine, q.get("have", ""), wait))
+                except ConnectionError:  # the phone stopped waiting
+                    return
             super().do_GET()  # the UI itself, for previewing in a browser
 
         def do_POST(self):
@@ -2520,6 +2543,18 @@ def selftest():
         clear_at(t0 + 4)  # asked and answered within one tick: nothing to show
         eng.tick()
         assert eng.alert is None, eng.alert
+
+        # /state: at once without (or with an old) fingerprint, else when something changes or the wait is over
+        p = wait_state(eng, "", 20)
+        t0 = time.monotonic()
+        assert wait_state(eng, "old", 20)["lp"] and time.monotonic() - t0 < 0.4
+        assert wait_state(eng, p["lp"], 1)["lp"] == p["lp"]
+        assert time.monotonic() - t0 >= 0.9
+        threading.Timer(
+            0.2, lambda: eng.act.ingest(f"{int(time.time())} Stop s8")
+        ).start()
+        t0 = time.monotonic()
+        assert wait_state(eng, p["lp"], 20)["e"] == "s" and time.monotonic() - t0 < 5
 
         # a window that has reset reads 0 % until the next poll
         eng.usage = {

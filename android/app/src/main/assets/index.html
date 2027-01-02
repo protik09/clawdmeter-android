@@ -6,7 +6,7 @@
 <title>Clawdmeter</title>
 <style>
 @font-face{font-family:Mono;src:url(fonts/DejaVuSansMono.ttf)}
-:root{--bg:#000;--panel:#1f1f1e;--text:#faf9f5;--dim:#b0aea5;--accent:#d97757;--green:#788c5d;--amber:#d97757;
+:root{--bg:#000000;--panel:#1f1f1e;--text:#faf9f5;--dim:#b0aea5;--accent:#d97757;--green:#788c5d;--amber:#d97757;
   --red:#c0392b;--track:#2a2a28;--clawd:#d97757;--eye:#141413;--u:min(1vw,.55vh)}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;user-select:none}
 html,body{height:100%;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;overflow:hidden}
@@ -43,9 +43,9 @@ header{display:grid;grid-template-columns:1fr auto 1fr;align-items:center} /* do
 #who .nudge .go{display:block;color:var(--accent);font-size:calc(6.5*var(--u));margin-top:calc(1*var(--u))}
 footer{font-family:Mono,monospace;color:var(--accent);font-size:calc(6.6*var(--u));text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.3em}
 #app.alerting footer{animation:pulse .8s infinite alternate}
-#app.alerting #stage{animation:glow 1.6s infinite alternate}
+#app.alerting #stage::after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 calc(10*var(--u)) #d9775773;animation:glow 1.6s infinite alternate} /* fades a still layer: animating the shadow itself repaints it 60 times a second */
 @keyframes pulse{to{opacity:.5}}
-@keyframes glow{from{box-shadow:none}to{box-shadow:inset 0 0 calc(10*var(--u)) #d9775773}}
+@keyframes glow{from{opacity:0}}
 @media (orientation:landscape){
   :root{--u:min(.5vw,.74vh)}
   #app{padding:calc(10*var(--u)) calc(5*var(--u)) calc(7*var(--u));display:grid;grid-template-columns:1.1fr 1fr;grid-template-rows:auto 1fr auto;grid-template-areas:"stage head" "stage cards" "stage foot";column-gap:calc(5*var(--u))}
@@ -179,10 +179,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // Always-on screen: touch the DOM only when something changed (every write costs a relayout/repaint).
 const setText = (el, v) => { if (el.textContent !== v) el.textContent = v; };
 const setStyle = (el, k, v) => { if (el.style[k] !== v) el.style[k] = v; };
-const timeout = ms => { // AbortSignal.timeout arrived in WebView 103; Android 13 can ship 101
-  if (AbortSignal.timeout) return AbortSignal.timeout(ms);
-  const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal;
-};
+let frameT = 0, frameR = 0; // the next frame(): a timer, or vsync
 let drawKey = '', faceKey = ''; // what the sprite and face canvases last drew
 
 // ---- state (device settings persist like the board's NVS) -------------------------------
@@ -210,10 +207,11 @@ applyTheme(P.th);
 const SRC = new Map(); // id (bridge URL or Bluetooth address) -> source
 function source(id, kind) {
   let s = SRC.get(id);
-  if (!s) SRC.set(id, s = { id, kind, p: {}, at: 0, es: undefined, hist: [], prevS: null, prevAcct: null, riseAt: 0, aAt: 0, sAt: null, wAt: null, dismissed: null, dup: null });
+  if (!s) SRC.set(id, s = { id, kind, p: {}, at: 0, lp: '', es: undefined, hist: [], prevS: null, prevAcct: null, riseAt: 0, aAt: 0, sAt: null, wAt: null, dismissed: null, dup: null });
   return s;
 }
-function answering(s) { return !s.dup && now() - s.at < 5000; }
+function fresh(s) { return now() - s.at < (s.lp ? WAIT_S * 1000 + 5000 : 5000); } // a bridge that holds its answers back is quiet for WAIT_S
+function answering(s) { return !s.dup && fresh(s); }
 function live(s) { return s.kind === 'ble' ? s.id === activeBle() : answering(s) && !isOff(s.id); }
 function sources() { return [...SRC.values()].filter(live); }
 function label(s) { return s.p.dev || (bleDevs.find(d => d.id === s.id) || {}).name || s.id.replace(/^https?:\/\//, ''); }
@@ -222,7 +220,7 @@ function ingest(s, p) {
   const t = now();
   s.at = t;
   if (s.kind === 'ble') { // a paired computer may change the stored display settings; any LAN device could fake Wi-Fi
-    for (const k of ['lv', 'aa', 'pm', 'th']) if (k in p && p[k] !== P[k]) { P[k] = p[k]; LS.set(k, p[k]); if (k === 'th') applyTheme(p.th); }
+    for (const k of ['lv', 'aa', 'pm', 'th']) if (k in p && p[k] !== P[k]) { P[k] = p[k]; LS.set(k, p[k]); if (k === 'th') { applyTheme(p.th); kick(); } }
   } else if ('pm' in p) P.pm = p.pm;
   if ('tf' in p) P.tf = p.tf;
   if ('a' in p) s.aAt = t;
@@ -276,24 +274,39 @@ function lvf() { return ({ 2: 1 / 0.6, 4: 1 / 1.8, 5: 1 / 3 })[P.lv] || 1; } // 
 window.onBridges = list => { found = Array.isArray(list) ? list : []; if (settingsOpen()) renderSettings(); };
 function bridgeUrls() { return [...new Set([...found.map(f => f.url), ...manual])]; }
 let lastRediscover = 0;
-async function pollOne(url) {
+// Radio use is the cost of polling. A bridge that sends `lp` (its state's fingerprint) gets it back, and answers when
+// something changes or after WAIT_S; older bridges answer at once and are asked every second.
+const WAIT_S = 10;
+const polls = new Map(); // url -> { ctl: the request under way, next: not before (performance.now), fails, ok: the last one was answered }
+async function pollOne(url, q) {
+  const ctl = q.ctl = new AbortController(), lp = q.ok && (SRC.get(url) || {}).lp;
+  const limit = setTimeout(() => ctl.abort(), lp ? WAIT_S * 1000 + 3000 : 3000);
   try {
-    const r = await fetch(url + '/state', { cache: 'no-store', signal: timeout(3000) });
-    const p = await r.json(), s = source(url, 'wifi');
+    const r = await fetch(url + '/state' + (lp ? `?wait=${WAIT_S}&have=${encodeURIComponent(lp)}` : ''), { cache: 'no-store', signal: ctl.signal });
+    const p = await r.json();
+    if (polls.get(url) !== q) return; // called off
+    const s = source(url, 'wifi');
+    q.fails = 0; q.ok = true;
+    s.lp = p.lp || '';
     // one computer can answer on several addresses (found + typed, Ethernet + Wi-Fi): keep one.
     // Same install id = same computer (two different "ubuntu" machines stay apart).
     const me = p.id || p.dev;
-    const twin = me && [...SRC.values()].find(o => o !== s && o.kind === 'wifi' && !o.dup && now() - o.at < 5000 && (o.p.id || o.p.dev) === me);
+    const twin = me && [...SRC.values()].find(o => o !== s && o.kind === 'wifi' && !o.dup && fresh(o) && (o.p.id || o.p.dev) === me);
     s.dup = twin ? twin.id : null;
     if (me && off.includes(url)) { off = [...new Set(off.map(x => x === url ? me : x))]; LS.set('off', off); } // hidden before it first answered: addresses change, ids don't
     if (s.dup || off.includes(me || url)) { s.at = now(); Object.assign(s.p, { id: p.id, dev: p.dev }); } // hidden: only note that it answers
     else ingest(s, p);
   } catch {
+    if (polls.get(url) !== q) return;
+    // off or asleep: ask less and less often, down to every 10 s
+    q.next = performance.now() + (settingsOpen() ? 0 : Math.min(10000, 1000 * 2 ** q.fails++));
     const s = SRC.get(url); // a found computer that went quiet may have a new address: Android cached the old one
+    if (s && s.lp && q.ok) s.at = Math.min(s.at, now() - WAIT_S * 1000); // 5 s to come back, as with an older bridge
+    q.ok = false;
     if (AND && found.some(f => f.url === url) && (!s || now() - s.at > 30000) && now() - lastRediscover > 60000) {
       lastRediscover = now(); AND.rediscover();
     }
-  }
+  } finally { clearTimeout(limit); q.ctl = null; }
 }
 function bridgeKey(url) { const s = SRC.get(url); return (s && (s.p.id || s.p.dev)) || url; }
 function isOff(url) { return off.includes(url) || off.includes(bridgeKey(url)); }
@@ -308,20 +321,26 @@ function toggleBridge(url) {
     if (hide && alert && alert.src === s) endAlert(false);
     Object.assign(s, { p: { id: s.p.id, dev: s.p.dev }, es: undefined, hist: [], prevS: null, prevAcct: null, riseAt: 0, aAt: 0, sAt: null, wAt: null, lastE: undefined, lastEAt: 0 });
   }
+  repoll(); // don't wait for the answer under way
   renderSettings(); render();
 }
-const inflight = new Set();
-async function pollLoop() {
-  for (;;) {
-    if (mode === 'wifi') {
-      const urls = bridgeUrls();
-      for (const [id, s] of SRC) if (s.kind === 'wifi' && !urls.includes(id)) SRC.delete(id);
-      // each computer on its own: one that doesn't answer (3 s timeout) mustn't hold up the rest
-      for (const u of urls) if (!inflight.has(u)) { inflight.add(u); pollOne(u).finally(() => inflight.delete(u)); }
-      if (settingsOpen()) renderSettings();
-    }
-    await sleep(1000);
+function pollAll() { // every second
+  if (mode !== 'wifi') return;
+  const urls = bridgeUrls();
+  for (const [id, s] of SRC) if (s.kind === 'wifi' && !urls.includes(id)) SRC.delete(id);
+  for (const [u, q] of polls) if (!urls.includes(u)) { polls.delete(u); if (q.ctl) q.ctl.abort(); }
+  // each computer on its own: one that doesn't answer mustn't hold up the rest
+  for (const u of urls) {
+    if (!polls.has(u)) polls.set(u, { ctl: null, next: 0, fails: 0, ok: false });
+    const q = polls.get(u);
+    if (!q.ctl && performance.now() >= q.next) pollOne(u, q);
   }
+  if (settingsOpen()) renderSettings();
+}
+function stopPolls() { const qs = [...polls.values()]; polls.clear(); for (const q of qs) if (q.ctl) q.ctl.abort(); }
+function repoll() { // ask every bridge again, now
+  stopPolls();
+  if (!document.hidden) pollAll();
 }
 
 // ---- Bluetooth: computers write to this phone; with several connected, the user picks one ----
@@ -351,7 +370,7 @@ function chooseBle(addr) {
 
 function setMode(m) {
   mode = m; LS.set('mode', m);
-  SRC.clear();
+  stopPolls(); SRC.clear();
   if (AND) { AND.setBle(m === 'ble'); AND.setDiscovery(m === 'wifi'); }
   renderSettings(); render();
 }
@@ -398,7 +417,7 @@ function render() {
   if (up && !wasUp) linkSince = now();
   if (up) downSince = 0; else if (!downSince) downSince = now();
   wasUp = up; $('#dot').classList.toggle('on', up);
-  renderWho();
+  renderWho(); statusTick();
 }
 function div(cls, text) { const e = document.createElement('div'); e.className = cls; e.textContent = text; return e; }
 let whoKey = '';
@@ -459,12 +478,21 @@ const VERBS = ['Accomplishing', 'Elucidating', 'Perusing', 'Actioning', 'Enchant
   'Crunching', 'Moseying', 'Transmuting', 'Deciphering', 'Mulling', 'Unfurling', 'Deliberating', 'Mustering', 'Unravelling',
   'Determining', 'Musing', 'Vibing', 'Discombobulating', 'Noodling', 'Wandering', 'Divining', 'Percolating', 'Whirring', 'Doing',
   'Wibbling', 'Effecting', 'Wizarding', 'Working', 'Wrangling'];
-const SPIN = ['·', '✻', '✽', '✶', '✳', '✢'], SPIN_MS = [260, 130, 130, 130, 130, 260];
+const SPIN = ['·', '✻', '✽', '✶', '✳', '✢'];
+// Every step redraws the screen: that's most of the app's CPU use while Claude works, so don't go faster.
+const SPIN_MS = 260;
 let spinPhase = 0, spinAt = 0, verbI = Math.floor(Math.random() * VERBS.length), verbAt = 0, verbTick = 0;
-function statusLine(t) {
+let statusT = 0;
+function statusTick() { // the spinner sets its own pace; without it, the calls from render() are enough
+  clearTimeout(statusT);
+  if (document.hidden || (faceUp && !alert)) return; // nobody sees it
+  if (statusLine(now())) statusT = setTimeout(statusTick, Math.max(20, spinAt + SPIN_MS - now()));
+}
+function spinIdx() { return spinPhase < 6 ? spinPhase : 10 - spinPhase; }
+function statusLine(t) { // returns whether the spinner is turning
   const el = $('#status');
-  if (alert) return setText(el, alert.m);
-  if (notice && t < notice.until) return setText(el, `${SPIN[1]} ${notice.m}`);
+  if (alert) { setText(el, alert.m); return false; }
+  if (notice && t < notice.until) { setText(el, `${SPIN[1]} ${notice.m}`); return false; }
   const verbMs = P.lv === 1 ? 60000 : 6000;
   if (t - verbAt >= verbMs) { verbAt = t; verbTick++; verbI = (verbI + 1) % VERBS.length; }
   let word, spin = P.lv !== 1;
@@ -479,11 +507,11 @@ function statusLine(t) {
   }
   let glyph = SPIN[1];
   if (spin) {
-    const idx = spinPhase < 6 ? spinPhase : 10 - spinPhase;
-    if (t - spinAt >= SPIN_MS[idx]) { spinAt = t; spinPhase = (spinPhase + 1) % 10; }
-    glyph = SPIN[spinPhase < 6 ? spinPhase : 10 - spinPhase];
+    if (t - spinAt >= SPIN_MS || t < spinAt) { spinAt = t; spinPhase = (spinPhase + 1) % 10; }
+    glyph = SPIN[spinIdx()];
   }
   setText(el, `${glyph} ${word}`);
+  return spin;
 }
 
 let h24 = null, h24At = 0;
@@ -502,7 +530,7 @@ function fmtTime(d) { // the clock's 12/24-hour choice: payload tf, else the pho
 function clock() { setText($('#clock'), fmtTime(new Date())); }
 
 // ---- sound -------------------------------------------------------------------------------
-let ac;
+let ac, acT = 0;
 function tones(freqs, gap = 0.14, dur = 0.22) {
   try {
     ac = ac || new AudioContext(); if (ac.state === 'suspended') ac.resume();
@@ -513,12 +541,14 @@ function tones(freqs, gap = 0.14, dur = 0.22) {
       g.gain.exponentialRampToValueAtTime(0.35, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
       o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur + 0.05); t += gap;
     }
+    // A running context keeps the phone's audio output open, playing silence: close it after the last note.
+    clearTimeout(acT); acT = setTimeout(() => ac.suspend(), (freqs.length * gap + dur) * 1000 + 1000);
   } catch {}
 }
 
 // ---- Clawd: sprite player ----------------------------------------------------------------
 const A = window.CLAWD, IMG = {};
-for (const k in A) if (A[k].file) { IMG[k] = new Image(); IMG[k].src = 'clawd/' + A[k].file; }
+for (const k in A) if (A[k].file) { IMG[k] = new Image(); IMG[k].onload = () => kick(); IMG[k].src = 'clawd/' + A[k].file; }
 const cv = $('#cv'), ctx = cv.getContext('2d');
 let cur = null, away = false, gen = 0, busy = false;
 
@@ -527,9 +557,10 @@ function play(name, o = {}) { // resolves true when finished, false when cut off
     if (cur) cur.res(false);
     const t = performance.now();
     cur = { name, i: o.from || 0, at: t, t0: t, hold: o.hold || 0, flip: !!o.flip, move: o.move || null, res };
+    kick();
   });
 }
-function stop() { if (cur) { const r = cur.res; cur = null; r(false); } }
+function stop() { if (cur) { const r = cur.res; cur = null; r(false); kick(); } }
 function step(t) {
   if (!cur) return;
   const a = A[cur.name];
@@ -554,11 +585,11 @@ function draw(t) {
   if (cur && cur.move) { const [x0, x1, d] = cur.move; x = x0 + (x1 - x0) * Math.min(1, (t - cur.t0) / d); }
   const ox = flip ? 55 - a.ox - a.w : a.ox;
   const dx = X0 + Math.round((ox + x) * k), dy = Y0 + a.oy * k;
-  const hidden = !cur && away, key = hidden ? W + 'x' + H : [W, H, name, i, flip, dx, img && img.complete].join();
+  const hidden = !cur && away, key = hidden ? W + 'x' + H : [W, H, name, i, flip, dx, img && img.naturalWidth].join();
   if (key === drawKey) return; // same picture as last frame: leave the canvas (and the GPU) alone
   drawKey = key;
   ctx.clearRect(0, 0, W, H);
-  if (hidden || !img || !img.complete) return;
+  if (hidden || !img || !img.naturalWidth) return; // not loaded (yet)
   ctx.save();
   if (flip) { ctx.translate(dx + a.w * k, dy); ctx.scale(-1, 1); ctx.drawImage(img, i * a.w, 0, a.w, a.h, 0, 0, a.w * k, a.h * k); }
   else ctx.drawImage(img, i * a.w, 0, a.w, a.h, dx, dy, a.w * k, a.h * k);
@@ -569,6 +600,7 @@ function fit() {
   for (const c of [cv, fcv]) { c.width = Math.round(c.clientWidth * dpr); c.height = Math.round(c.clientHeight * dpr); }
   ctx.imageSmoothingEnabled = false;
   drawKey = faceKey = ''; // resized canvases are blank: draw again
+  kick();
 }
 
 // A sequence owns Clawd until it ends or a newer one starts (gen).
@@ -651,6 +683,7 @@ function startAlert(m, chime, ai, ttl, src) {
   alert = { m, ai, until: now() + ttl, src: src || null };
   lastEventAt = now();
   $('#app').classList.add('alerting');
+  statusTick();
   if (chime && isNew) tones([988, 1319], 0.16, 0.35);
   if (faceUp) faceDrop(true);
   if (!isNew) return;
@@ -671,6 +704,7 @@ function endAlert(byTap) {
   }
   alert = null;
   $('#app').classList.remove('alerting');
+  statusTick();
   run(async () => {}); // cut the alert animation; back to still
 }
 
@@ -704,6 +738,7 @@ const fcv = $('#fcv'), fctx = fcv.getContext('2d');
 let faceUp = false, blinkUntil = 0, blink2At = 0, glance = 0, glanceTo = 0, glanceFrom = 0, glanceAt = 0, nextFaceAct = 0;
 function setFace(up) {
   faceUp = up; $('#face').classList.toggle('up', up);
+  kick(); statusTick();
   if (AND) AND.setBg(getComputedStyle(document.documentElement).getPropertyValue(up ? '--clawd' : '--bg').trim());
 }
 function faceRise() {
@@ -717,6 +752,7 @@ function faceRise() {
 function faceDrop(quick) {
   if (!faceUp) return;
   blinkUntil = performance.now() + 180;
+  kick();
   setTimeout(() => {
     setFace(false);
     if (!alert) run(async live => { await sleep(300); await home(live); });
@@ -747,7 +783,7 @@ function drawFace(t) {
     const r = Math.random(); nextFaceAct = t + rnd(2000, 6000);
     if (r < 0.45) blinkUntil = performance.now() + 180;
     else if (r < 0.57) { blinkUntil = performance.now() + 180; blink2At = performance.now() + 320; }
-    else { glanceFrom = glance; glanceTo = r < 0.79 ? -1 : 1; glanceAt = performance.now(); setTimeout(() => { glanceFrom = glance; glanceTo = 0; glanceAt = performance.now(); }, rnd(700, 1600) + 280); }
+    else { glanceFrom = glance; glanceTo = r < 0.79 ? -1 : 1; glanceAt = performance.now(); setTimeout(() => { glanceFrom = glance; glanceTo = 0; glanceAt = performance.now(); kick(); }, rnd(700, 1600) + 280); }
   }
   const pn = performance.now();
   if (blink2At && pn > blink2At) { blinkUntil = pn + 180; blink2At = 0; }
@@ -968,20 +1004,37 @@ document.querySelectorAll('#about [data-url]').forEach(b => b.addEventListener('
 // ---- main loop ----------------------------------------------------------------------------
 addEventListener('resize', fit);
 fit();
-// Sprite frames last >= 80 ms, so a 25 Hz timer is enough; vsync (60 Hz) only while something glides.
+// Battery: wake up only when the picture changes. That's vsync (60 Hz) while something glides, else a timer for the next
+// sprite frame or blink, and nothing while Clawd sits still. Whatever changes what's drawn calls kick().
 function frame() {
-  const t = performance.now();
-  step(t); draw(t); drawFace(t);
-  if ((cur && cur.move) || (faceUp && t - glanceAt < 320)) requestAnimationFrame(frame);
-  else setTimeout(frame, 40);
+  clearTimeout(frameT); cancelAnimationFrame(frameR);
+  if (document.hidden) return;
+  const t = performance.now(), was = cur;
+  step(t);
+  if (was && !cur) return kick(); // ended: first let the sequence say what comes next
+  draw(t); drawFace(t);
+  if ((cur && cur.move) || (faceUp && t - glanceAt < 320)) { frameR = requestAnimationFrame(frame); return; }
+  const next = Math.min(cur ? cur.at + A[cur.name].ms[cur.i] : Infinity,
+    !faceUp ? Infinity : blinkUntil > t ? blinkUntil : blink2At || nextFaceAct);
+  if (next < Infinity) frameT = setTimeout(frame, Math.max(1, Math.ceil(next - performance.now()) + 1));
 }
-frame();
-setInterval(() => { clock(); render(); }, 1000);
-setInterval(() => { tick(); statusLine(now()); }, 125);
+function kick() { clearTimeout(frameT); frameT = setTimeout(frame, 0); }
+// Hidden (screen off, another app in front): no timers, no network, no drawing.
+let beatT = 0, hiddenAt = 0;
+function beat() { clock(); pollAll(); render(); tick(); }
+function wake() {
+  clearInterval(beatT);
+  if (document.hidden) { hiddenAt = performance.now(); clearTimeout(statusT); stopPolls(); return; }
+  if (cur && hiddenAt) { const d = performance.now() - hiddenAt; cur.at += d; cur.t0 += d; } // go on where he was
+  hiddenAt = 0;
+  clock(); repoll(); kick();
+  beatT = setInterval(beat, 1000);
+}
+document.addEventListener('visibilitychange', wake);
 setInterval(() => { $('#app').style.transform = `translate(${Math.round(rnd(-4, 4))}px,${Math.round(rnd(-4, 4))}px)`; }, 60000); // AMOLED burn-in
 clock(); render(); renderUpdate();
 setMode(mode);
-pollLoop();
+wake();
 if (!LS.get('setup', false)) openSettings();
 </script>
 </body>

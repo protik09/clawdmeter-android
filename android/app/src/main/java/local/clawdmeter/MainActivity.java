@@ -90,7 +90,7 @@ public class MainActivity extends Activity {
     NsdManager.DiscoveryListener disc;
     final Map<String, String> found = new ConcurrentHashMap<>(); // mDNS service name -> bridge URL
     final ArrayDeque<NsdServiceInfo> toResolve = new ArrayDeque<>(); // UI thread only
-    boolean resolving;
+    boolean resolving, wantNsd;
     final ExecutorService probe = Executors.newCachedThreadPool();
     Updater upd;
     SharedPreferences prefs;
@@ -152,12 +152,19 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         shown = true;
-        refreshDiscovery();
+        web.onResume();
+        startDiscovery();
+        advertise();
     }
 
     @Override
     protected void onStop() {
+        // Battery: hidden, the page stops its timers and polling (visibilitychange), and nothing here keeps a radio
+        // busy. A connected Bluetooth computer stays connected.
         shown = false;
+        web.onPause();
+        pauseDiscovery();
+        stopAdvertising();
         super.onStop();
     }
 
@@ -243,7 +250,7 @@ public class MainActivity extends Activity {
         /** Wi-Fi mode: look for bridges on the LAN. */
         @JavascriptInterface
         public void setDiscovery(boolean on) {
-            runOnUiThread(() -> { if (on) startDiscovery(); else stopDiscovery(); });
+            runOnUiThread(() -> { wantNsd = on; if (on) startDiscovery(); else stopDiscovery(); });
         }
 
         /** Tap ended an alert: tell the computer that raised it, as the board does. */
@@ -343,8 +350,7 @@ public class MainActivity extends Activity {
 
     void stopBle() {
         if (gatt == null) return;
-        BluetoothLeAdvertiser a = bm.getAdapter().getBluetoothLeAdvertiser();
-        if (a != null) a.stopAdvertising(advCb);
+        stopAdvertising();
         gatt.close();
         gatt = null;
         connected.clear();
@@ -353,8 +359,14 @@ public class MainActivity extends Activity {
         status("off");
     }
 
-    void advertise() {
+    void stopAdvertising() {
         if (gatt == null) return;
+        BluetoothLeAdvertiser a = bm.getAdapter().getBluetoothLeAdvertiser();
+        if (a != null) a.stopAdvertising(advCb);
+    }
+
+    void advertise() {
+        if (gatt == null || !shown) return; // onStart advertises
         BluetoothLeAdvertiser a = bm.getAdapter().getBluetoothLeAdvertiser();
         if (a == null) { status("BLE advertising unsupported"); return; }
         a.stopAdvertising(advCb);
@@ -460,7 +472,7 @@ public class MainActivity extends Activity {
     // ---- Wi-Fi: find bridges on the LAN (mDNS / DNS-SD) ----------------------------------
 
     void startDiscovery() {
-        if (disc != null) return;
+        if (disc != null || !wantNsd || !shown) return; // onStart looks
         nsd = getSystemService(NsdManager.class);
         disc = new NsdManager.DiscoveryListener() {
             @Override public void onServiceFound(NsdServiceInfo si) { runOnUiThread(() -> watch(si)); }
@@ -474,23 +486,18 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Back in front: look again, keeping the computers already found. While hidden, reach() failed for any computer
-     * found meanwhile (no network), and NSD reports a cached service only once, to the listener that asked first;
-     * a new listener gets every cached one again, to probe now that the network is back.
+     * Hidden: stop looking (it keeps Wi-Fi listening to multicast), but keep the computers already found. onStart's
+     * new listener gets every service again, cached ones too, to probe now that the network is back.
      */
-    void refreshDiscovery() {
+    void pauseDiscovery() {
         if (disc == null) return;
         try { nsd.stopServiceDiscovery(disc); } catch (IllegalArgumentException ignored) { }
         disc = null;
         toResolve.clear();
-        startDiscovery();
     }
 
     void stopDiscovery() {
-        if (disc == null) return;
-        try { nsd.stopServiceDiscovery(disc); } catch (IllegalArgumentException ignored) { }
-        disc = null;
-        toResolve.clear();
+        pauseDiscovery();
         if (!found.isEmpty()) { found.clear(); pushBridges(); }
     }
 
