@@ -74,6 +74,8 @@ footer{font-family:Mono,monospace;color:var(--accent);font-size:calc(6.6*var(--u
 .item .tag{color:var(--dim);font-size:12px}
 .item .x{flex:none;padding:2px 10px;border-radius:8px;border:1px solid #8886;background:var(--panel);color:var(--text);font:inherit}
 .sdot{width:9px;height:9px;border-radius:50%;background:#777;flex:none}.sdot.on{background:var(--green)}
+.item .tog{flex:none;display:flex;align-items:center;gap:10px;margin:-8px 0 -8px -10px;padding:12px 6px 12px 10px;border:0;background:none;color:inherit;font:inherit} /* the dot and the name: a finger-sized target */
+.tog[aria-pressed=false]{opacity:.55}.tog[aria-pressed=false] .sdot{background:none;box-shadow:inset 0 0 0 2px #999}
 .addrow{display:flex;gap:8px}.addrow input{flex:1}.addrow button{flex:none;padding:0 16px;border-radius:10px;border:1px solid #8886;background:var(--bg);color:var(--text);font:inherit}
 #dlist button{text-align:left;padding:11px 14px;border-radius:10px;border:1px solid #8886;background:var(--bg);color:var(--text);font:inherit}#dlist button.sel{background:var(--accent);border-color:var(--accent);color:#000}
 #blelabel.ask{color:var(--accent);font-size:15px}
@@ -115,7 +117,7 @@ footer{font-family:Mono,monospace;color:var(--accent);font-size:calc(6.6*var(--u
   <h2>Clawdmeter</h2>
   <div><label>Interface</label><div class="seg"><button data-m="wifi">Wi-Fi</button><button data-m="ble">Bluetooth</button></div></div>
   <div id="wifiopts">
-    <label>Computers running the bridge (all of them are shown)</label>
+    <label>Computers running the bridge (tap one to show or hide it)</label>
     <div id="blist" class="list"></div>
     <div class="addrow"><input id="url" placeholder="Add by address, e.g. 192.168.1.20" inputmode="url" spellcheck="false"><button id="add">Add</button></div>
   </div>
@@ -189,6 +191,7 @@ let mode = LS.get('mode', 'wifi');
 // hand-entered bridge addresses (older versions kept one under 'bridge')
 let manual = LS.get('manual', null) || (LS.get('bridge', null) ? [LS.get('bridge', null)] : location.protocol.startsWith('http') ? [location.origin] : []);
 let found = [];                                     // [{name, url}] bridges found on the LAN (Android NSD)
+let off = LS.get('off', []);                        // Wi-Fi computers the user hid: install ids (or the URL until the id is known)
 let bleDevs = [], bleText = '', blePick = LS.get('blePick', ''), lastBle = {};
 let linkSince = 0, downSince = now(), wasUp = false, lastEventAt = now(), turnStart = 0, alert = null;
 
@@ -210,7 +213,8 @@ function source(id, kind) {
   if (!s) SRC.set(id, s = { id, kind, p: {}, at: 0, es: undefined, hist: [], prevS: null, prevAcct: null, riseAt: 0, aAt: 0, sAt: null, wAt: null, dismissed: null, dup: null });
   return s;
 }
-function live(s) { return s.kind === 'ble' ? s.id === activeBle() : !s.dup && now() - s.at < 5000; }
+function answering(s) { return !s.dup && now() - s.at < 5000; }
+function live(s) { return s.kind === 'ble' ? s.id === activeBle() : answering(s) && !isOff(s.id); }
 function sources() { return [...SRC.values()].filter(live); }
 function label(s) { return s.p.dev || (bleDevs.find(d => d.id === s.id) || {}).name || s.id.replace(/^https?:\/\//, ''); }
 
@@ -281,13 +285,30 @@ async function pollOne(url) {
     const me = p.id || p.dev;
     const twin = me && [...SRC.values()].find(o => o !== s && o.kind === 'wifi' && !o.dup && now() - o.at < 5000 && (o.p.id || o.p.dev) === me);
     s.dup = twin ? twin.id : null;
-    if (s.dup) s.at = now(); else ingest(s, p);
+    if (me && off.includes(url)) { off = [...new Set(off.map(x => x === url ? me : x))]; LS.set('off', off); } // hidden before it first answered: addresses change, ids don't
+    if (s.dup || off.includes(me || url)) { s.at = now(); Object.assign(s.p, { id: p.id, dev: p.dev }); } // hidden: only note that it answers
+    else ingest(s, p);
   } catch {
     const s = SRC.get(url); // a found computer that went quiet may have a new address: Android cached the old one
     if (AND && found.some(f => f.url === url) && (!s || now() - s.at > 30000) && now() - lastRediscover > 60000) {
       lastRediscover = now(); AND.rediscover();
     }
   }
+}
+function bridgeKey(url) { const s = SRC.get(url); return (s && (s.p.id || s.p.dev)) || url; }
+function isOff(url) { return off.includes(url) || off.includes(bridgeKey(url)); }
+function allHidden() { return !linkUp() && [...SRC.values()].some(s => s.kind === 'wifi' && answering(s)); }
+function toggleBridge(url) {
+  const k = bridgeKey(url), hide = !isOff(url);
+  off = off.filter(x => x !== url && x !== k);
+  if (hide) off.push(k);
+  LS.set('off', off);
+  lastEventAt = now();
+  for (const s of SRC.values()) if (s.kind === 'wifi' && bridgeKey(s.id) === k) { // start afresh: what happened while hidden isn't news
+    if (hide && alert && alert.src === s) endAlert(false);
+    Object.assign(s, { p: { id: s.p.id, dev: s.p.dev }, es: undefined, hist: [], prevS: null, prevAcct: null, riseAt: 0, aAt: 0, sAt: null, wAt: null, lastE: undefined, lastEAt: 0 });
+  }
+  renderSettings(); render();
 }
 const inflight = new Set();
 async function pollLoop() {
@@ -381,21 +402,26 @@ function render() {
 }
 function div(cls, text) { const e = document.createElement('div'); e.className = cls; e.textContent = text; return e; }
 let whoKey = '';
-const nudge = el('button', 'nudge'); // no computer for a while: point at the bridge installer
-nudge.append(el('span', 'dev', 'No computer found'), el('span', 'go', 'Install the bridge ›'));
-nudge.addEventListener('click', e => { e.stopPropagation(); openInstall(); });
+function makeNudge(text, go, fn) {
+  const b = el('button', 'nudge');
+  b.append(el('span', 'dev', text), el('span', 'go', go));
+  b.addEventListener('click', e => { e.stopPropagation(); fn(); });
+  return b;
+}
+const nudge = makeNudge('No computer found', 'Install the bridge ›', () => openInstall()); // none for a while: point at the installer
+const hiddenNudge = makeNudge('All computers are hidden', 'Choose computers ›', () => openSettings());
 function renderWho() { // which computer(s) and project(s) Claude Code is working on
   const rows = sources().sort((a, b) => (b.p.n | 0) - (a.p.n | 0)).slice(0, 3).map(s => {
     const n = s.p.n | 0, pj = Array.isArray(s.p.pj) ? s.p.pj.map(String) : [];
     return [[label(s), n ? `${n} session${n > 1 ? 's' : ''} active` : 'idle'].join(' · '), pj, n];
   });
-  const lost = !rows.length && downSince > 0 && now() - downSince > 10000;
-  const key = JSON.stringify(rows) + lost;
+  const lost = rows.length ? null : allHidden() ? hiddenNudge : downSince > 0 && now() - downSince > 10000 ? nudge : null;
+  const key = JSON.stringify(rows) + (lost ? lost.textContent : '');
   if (key === whoKey) return;
   whoKey = key;
   const who = $('#who');
   who.classList.toggle('multi', rows.length > 1 || rows.some(r => r[1].length > 1));
-  if (lost) return who.replaceChildren(nudge);
+  if (lost) return who.replaceChildren(lost);
   // One line per project (on a shared line the ellipsis hid all but the first), capped to stay clear of Clawd.
   const cap = rows.length > 1 ? 2 : 3;
   who.replaceChildren(...rows.map(([dev, pj, n]) => {
@@ -600,7 +626,17 @@ function hookEvent(e) {
     if (long && P.lv > 1 && !alert && !faceUp && !inShow()) run(async live => { await home(live); await play('waving'); });
   }
 }
-function inShow() { return busy && cur && SHOWS.flat().includes(cur.name); }
+function inShow() { return busy && cur && (cur.name === 'plugging_in' || SHOWS.flat().includes(cur.name)); }
+
+// No computer shown: he keeps failing to plug in the network cable. Once one is, the attempt under way succeeds
+// (the frames after loopEnd): the PC lights up and he celebrates.
+let unplugged = false;
+function plugScene(connected) {
+  run(async live => {
+    await home(live); if (!live()) return;
+    if (await play('plugging_in', connected ? { from: A.plugging_in.loopEnd } : { hold: Infinity })) unplugged = false;
+  });
+}
 
 function windowReset(chime) {
   if (chime) tones([660, 880, 1175], 0.16, 0.3);
@@ -641,12 +677,22 @@ function endAlert(byTap) {
 function tick() {
   const t = now();
   if (alert && t > alert.until) endAlert(true); // the board's 2-minute timeout also notifies dismiss
-  if (alert || busy) return;
+  if (alert) return;
+  const up = linkUp(), down = P.lv > 1 && !up && (allHidden() || (downSince > 0 && t - downSince > 4000)); // 4 s: starting up, or a blip
+  if (down) unplugged = true;
+  const trying = busy && !!cur && cur.name === 'plugging_in' && cur.hold === Infinity;
+  if (trying && up) { cur.hold = 0; lastEventAt = t; return; }
+  const gliding = !!cur && (!!cur.move || cur.name === 'plugging_in'); // cutting a walk would make him jump
+  if (busy && !trying && (gliding || !down)) return; // the scene doesn't wait for an idle act or a show to end
   if (faceUp) {
-    if (P.lv > 1 && t > nextDip) calmDip();
+    if (unplugged && up) { lastEventAt = t; faceDrop(true); }
+    else if (P.lv > 1 && t > nextDip) calmDip();
     return;
   }
+  if (unplugged && up) { lastEventAt = t; return plugScene(true); }
   if (P.lv > 1 && t - lastEventAt > 600000 && activity() === 0) return faceRise();
+  if (trying) return;
+  if (down) return plugScene(false);
   const showAt = P.lv >= 5 ? 2 : 3;
   if (activity() >= showAt) { if (!a3Since) a3Since = t; } else a3Since = 0;
   if (P.lv > 1 && a3Since && t - a3Since > 300000 * lvf() && t - lastShowAt > 900000 * lvf()) return show();
@@ -678,6 +724,10 @@ function faceDrop(quick) {
 }
 function calmDip() {
   setFace(false);
+  if (unplugged) { // the cable scene instead, for about 20 s; then tick() raises the face again
+    lastEventAt = now() - 580000;
+    return run(async live => { await sleep(500); await home(live); });
+  }
   dipWalk = !dipWalk;
   run(async live => {
     await sleep(500); if (!live()) return;
@@ -740,24 +790,30 @@ $('#menu').addEventListener('click', e => { e.stopPropagation(); openSettings();
 function settingsOpen() { return $('#settings').classList.contains('open'); }
 function openSettings() { renderSettings(); $('#settings').classList.add('open'); }
 function el(tag, cls, text) { const e = document.createElement(tag); e.className = cls; if (text) e.textContent = text; return e; }
+let listKey = '';
 function renderSettings() {
   document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('sel', b.dataset.m === mode));
   $('#wifiopts').style.display = mode === 'wifi' ? '' : 'none';
   $('#bleopts').style.display = mode === 'ble' ? '' : 'none';
   const urls = bridgeUrls();
-  $('#blist').replaceChildren(...(urls.length ? urls.map(u => {
-    const s = SRC.get(u), ok = s && !s.dup && now() - s.at < 5000, f = found.find(x => x.url === u);
+  const lkey = JSON.stringify(urls.map(u => { const s = SRC.get(u); return [u, isOff(u), manual.includes(u), !!s && answering(s), s && s.dup, s && s.p.dev, found.find(x => x.url === u)]; }));
+  // rebuild only on a change: this runs every second, and replacing a button mid-tap loses the tap
+  if (lkey !== listKey) { listKey = lkey; $('#blist').replaceChildren(...(urls.length ? urls.map(u => {
+    const s = SRC.get(u), ok = s && answering(s), shownHere = !isOff(u), f = found.find(x => x.url === u);
     const name = s && s.p.dev ? s.p.dev : f ? f.name.replace(/^Clawdmeter on /, '') : '';
     const row = el('div', 'item');
-    row.append(el('span', 'sdot' + (ok ? ' on' : '')), el('span', 'nm', name || u.replace(/^https?:\/\//, '')),
-      el('span', 'ad', (name ? u.replace(/^https?:\/\//, '') : '') + (s && s.dup ? ' (same computer)' : !s || ok ? '' : ' (not answering)')));
+    const tog = el('button', 'tog');
+    tog.setAttribute('aria-pressed', shownHere);
+    tog.append(el('span', 'sdot' + (ok ? ' on' : '')), el('span', 'nm', name || u.replace(/^https?:\/\//, '')));
+    tog.onclick = () => toggleBridge(u);
+    row.append(tog, el('span', 'ad', (shownHere ? '' : 'hidden ') + (name ? u.replace(/^https?:\/\//, '') : '') + (s && s.dup ? ' (same computer)' : !s || ok ? '' : ' (not answering)')));
     if (manual.includes(u)) {
       const x = el('button', 'x', '\u00d7');
       x.onclick = () => { manual = manual.filter(m => m !== u); LS.set('manual', manual); renderSettings(); };
       row.append(x);
     } else row.append(el('span', 'tag', 'found'));
     return row;
-  }) : [el('div', 'note', AND ? 'Looking for computers running the bridge on this network\u2026' : 'Add the bridge address below.')]));
+  }) : [el('div', 'note', AND ? 'Looking for computers running the bridge on this network\u2026' : 'Add the bridge address below.')])); }
   const ask = bleDevs.length > 1 && !activeBle();
   $('#blelabel').className = ask ? 'ask' : '';
   $('#blelabel').textContent = !AND ? 'Bluetooth needs the Android app.'

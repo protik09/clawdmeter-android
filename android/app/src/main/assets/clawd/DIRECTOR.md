@@ -14,6 +14,7 @@ Names are manifest keys. Only one Clawd is ever on screen; he enters and leaves 
 - **Window reset** (a real sample whose session % drops >5 points): `jumping_happy` x2 with the chime. If he's out he hurries back, and it waits up to 5 min for him.
 - **Tap on meters (peek):** `jumping` from frame 1 at 2x (startled hop), he exits at 4x, then the face rises and looks toward the tap.
 - **Screensaver** (10 min with no hook event, tap, button, alert or usage rise): walks off, then the face rises. Every 3–5 min a calm dip: the face drops, he walks on, plays `magnifier` or `walking` (alternating, loop held 10 s), walks off, and the face rises again.
+- **No computer shown (this app only, not the firmware):** `plugging_in`, looped over failed attempts after 4 s without a computer, or at once if all are hidden. When one connects, the loop ends and the remaining frames play the success. The screensaver still takes over after 10 min; its calm dips then show this scene for ~20 s.
 - **Never chosen by the director:** `crab_walking`, `trumpet`, `basketball` (listed in the Normal performer group, but shows start at Active).
 
 ## The face (procedural, no sprite)
